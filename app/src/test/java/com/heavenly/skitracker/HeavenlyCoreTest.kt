@@ -1,0 +1,219 @@
+package com.heavenly.skitracker
+
+import com.heavenly.skitracker.data.LiftStatus
+import com.heavenly.skitracker.data.SkiLift
+import com.heavenly.skitracker.data.SkiTrail
+import com.heavenly.skitracker.data.TerrainStatusParser
+import com.heavenly.skitracker.data.TrackPoint
+import com.heavenly.skitracker.data.TrailDifficulty
+import com.heavenly.skitracker.geo.ControlPoint
+import com.heavenly.skitracker.geo.RunAnnouncerEngine
+import com.heavenly.skitracker.geo.ThinPlateSpline
+import com.heavenly.skitracker.service.SkiSessionManager
+import com.heavenly.skitracker.ui.SessionStats
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.File
+import kotlin.math.hypot
+
+class HeavenlyCoreTest {
+
+    @Test
+    fun thinPlateSpline_matchesBundledGcpsAndRoundTrips() {
+        val assetFile = File("src/main/assets/heavenly_ski_data.json")
+        assertTrue("Bundled ski dataset should exist", assetFile.exists())
+
+        val root = JSONObject(assetFile.readText())
+        val gcpArr = root.getJSONArray("gcps")
+        assertTrue("Expected at least 40 GCPs", gcpArr.length() >= 40)
+
+        val gcps = (0 until gcpArr.length()).map { i ->
+            val o = gcpArr.getJSONObject(i)
+            ControlPoint(
+                name = o.getString("name"),
+                lat = o.getDouble("lat"),
+                lon = o.getDouble("lon"),
+                u = o.getDouble("u"),
+                v = o.getDouble("v")
+            )
+        }
+
+        val tps = ThinPlateSpline(gcps)
+        var maxUvErr = 0.0
+        var maxRoundTripMeters = 0.0
+        for (g in gcps) {
+            val (u, v) = tps.latLonToUv(g.lat, g.lon)
+            val err = hypot(u - g.u, v - g.v)
+            if (err > maxUvErr) maxUvErr = err
+
+            val (lat2, lon2) = tps.uvToLatLon(u, v)
+            val distM = ThinPlateSpline.haversineMeters(g.lat, g.lon, lat2, lon2)
+            if (distM > maxRoundTripMeters) maxRoundTripMeters = distM
+        }
+
+        assertTrue("Forward TPS residual too large: $maxUvErr", maxUvErr < 0.005)
+        assertTrue("Inverse TPS round-trip error too large: $maxRoundTripMeters m", maxRoundTripMeters < 25.0)
+    }
+
+    @Test
+    fun terrainStatusParser_extractsAndParsesVailFeed() {
+        val sampleHtml = """
+            <html><head></head><body>
+            <script>
+            FR.TerrainStatusFeed = {"Date":"\/Date(1796871098416)\/","ResortId":7,"GroomingAreas":[
+              {"Id":202,"Name":"California","Trails":[
+                {"Id":2727,"Name":"Maggie's","Difficulty":1,"IsOpen":true,"IsGroomed":true},
+                {"Id":2729,"Name":"World Cup","Difficulty":2,"IsOpen":false,"IsGroomed":null}
+              ]}
+            ],"Lifts":[
+              {"Id":2771,"Name":"The Tram","Status":1,"Type":"tram","Mountain":"California","WaitTimeInMinutes":4},
+              {"Id":2774,"Name":"Sky","Status":3,"Type":"quad","Mountain":"California","WaitTimeInMinutes":0},
+              {"Id":2800,"Name":"Mott","Status":0,"Type":"double","Mountain":"Nevada","WaitTimeInMinutes":null}
+            ]};
+            FR.LiftStatusFilters = [];
+            </script>
+            </body></html>
+        """.trimIndent()
+
+        val extracted = TerrainStatusParser.extractFeedJson(sampleHtml)
+        assertNotNull("Should extract FR.TerrainStatusFeed JSON", extracted)
+
+        val feed = TerrainStatusParser.parseFeedJson(extracted!!)
+        assertEquals(3, feed.lifts.size)
+        assertEquals(2, feed.trails.size)
+
+        val tram = feed.lifts.first { it.name == "The Tram" }
+        assertEquals(LiftStatus.OPEN, tram.status)
+        assertEquals(4, tram.waitMinutes)
+
+        val sky = feed.lifts.first { it.name == "Sky" }
+        assertEquals(LiftStatus.SCHEDULED, sky.status)
+
+        val maggies = feed.trails.first { it.name == "Maggie's" }
+        assertTrue(maggies.isOpen)
+        assertTrue(maggies.isGroomed)
+
+        val worldCup = feed.trails.first { it.name == "World Cup" }
+        assertFalse(worldCup.isOpen)
+        assertFalse(worldCup.isGroomed)
+    }
+
+    @Test
+    fun resortBoundsAndPolylineDistance_workAccurately() {
+        assertTrue(ThinPlateSpline.isInsideHeavenlyArea(38.9234, -119.9158))
+        assertFalse(ThinPlateSpline.isInsideHeavenlyArea(37.7749, -122.4194))
+
+        val line = listOf(38.9230 to -119.9160, 38.9180 to -119.9040)
+        val distOnLine = ThinPlateSpline.distanceToPolylineMeters(38.9205, -119.9100, line)
+        assertTrue("Midpoint should be ~0m from line, got $distOnLine", distOnLine < 5.0)
+    }
+
+    @Test
+    fun bundledTrails_haveNoScrambledZigzags() {
+        val assetFile = File("src/main/assets/heavenly_ski_data.json")
+        val root = JSONObject(assetFile.readText())
+        val trails = root.getJSONArray("trails")
+        assertTrue(trails.length() >= 150)
+
+        for (i in 0 until trails.length()) {
+            val tr = trails.getJSONObject(i)
+            val coords = tr.getJSONArray("coords")
+            var sharpReversals = 0
+            for (j in 1 until coords.length() - 1) {
+                val p0 = coords.getJSONArray(j - 1)
+                val p1 = coords.getJSONArray(j)
+                val p2 = coords.getJSONArray(j + 1)
+                val v1x = p1.getDouble(0) - p0.getDouble(0)
+                val v1y = p1.getDouble(1) - p0.getDouble(1)
+                val v2x = p2.getDouble(0) - p1.getDouble(0)
+                val v2y = p2.getDouble(1) - p1.getDouble(1)
+                val l1 = hypot(v1x, v1y)
+                val l2 = hypot(v2x, v2y)
+                if (l1 > 1e-6 && l2 > 1e-6) {
+                    val cosA = (v1x * v2x + v1y * v2y) / (l1 * l2)
+                    if (cosA < -0.5) sharpReversals++
+                }
+            }
+            assertTrue(
+                "Trail ${tr.getString("displayName")} has $sharpReversals sharp reversals (possible scrambled order)",
+                sharpReversals <= 2
+            )
+        }
+    }
+
+    @Test
+    fun runAnnouncer_suppressesOnLiftAndAnnouncesRunTransitions() {
+        val skyLift = SkiLift(
+            id = 1, officialName = "Sky", displayName = "Sky Express",
+            mountain = "California", type = "quad", capacity = 4,
+            status = LiftStatus.OPEN, waitMinutes = 0,
+            coords = listOf(38.9235 to -119.9158, 38.9174 to -119.9024),
+            uv = listOf(0.61f to 0.49f, 0.55f to 0.14f),
+            centerLat = 38.920, centerLon = -119.909, centerU = 0.58f, centerV = 0.32f
+        )
+        val mombo = SkiTrail(
+            id = 10, officialId = 100, officialName = "Mombo", displayName = "Mombo",
+            area = "California", difficulty = TrailDifficulty.BLUE,
+            isOpen = true, isGroomed = true,
+            coords = listOf(38.9210 to -119.9210, 38.9240 to -119.9250),
+            uv = listOf(0.75f to 0.42f, 0.76f to 0.50f),
+            labelLat = 38.9225, labelLon = -119.9230, labelU = 0.755f, labelV = 0.46f
+        )
+        val momboLower = SkiTrail(
+            id = 11, officialId = 101, officialName = "Mombo Lower", displayName = "Mombo Lower",
+            area = "California", difficulty = TrailDifficulty.BLUE,
+            isOpen = true, isGroomed = false,
+            coords = listOf(38.9240 to -119.9250, 38.9265 to -119.9275),
+            uv = listOf(0.76f to 0.50f, 0.77f to 0.55f),
+            labelLat = 38.9252, labelLon = -119.9262, labelU = 0.765f, labelV = 0.525f
+        )
+        val lifts = listOf(skyLift)
+        val trails = listOf(mombo, momboLower)
+        val engine = RunAnnouncerEngine(confirmFixesRequired = 2, sameRunCooldownMs = 45_000L)
+
+        // 1. Riding uphill on Sky Express -> must be detected as lift, zero spoken announcements
+        val rLift1 = engine.update(38.9225, -119.9136, 8700, 10f, 1000L, lifts, trails)
+        val rLift2 = engine.update(38.9215, -119.9114, 8950, 10f, 3000L, lifts, trails)
+        assertTrue(rLift2.isOnLift)
+        assertNull(rLift1.spokenAnnouncement)
+        assertNull(rLift2.spokenAnnouncement)
+
+        // 2. Start skiing Mombo (descending) -> 1st fix waits for confirmation, 2nd fix announces!
+        val rMombo1 = engine.update(38.9215, -119.9216, 8900, 22f, 10_000L, lifts, trails)
+        assertFalse(rMombo1.isOnLift)
+        assertNull(rMombo1.spokenAnnouncement)
+
+        val rMombo2 = engine.update(38.9222, -119.9226, 8820, 24f, 12_000L, lifts, trails)
+        assertEquals("Starting Mombo, groomed", rMombo2.spokenAnnouncement)
+
+        // 3. Continuing on Mombo -> stays silent
+        val rMombo3 = engine.update(38.9230, -119.9236, 8750, 24f, 14_000L, lifts, trails)
+        assertNull(rMombo3.spokenAnnouncement)
+
+        // 4. Transition to Mombo Lower -> announces natural "Starting Lower Mombo" on 2nd fix
+        val rLow1 = engine.update(38.9250, -119.9260, 8620, 21f, 16_000L, lifts, trails)
+        assertNull(rLow1.spokenAnnouncement)
+        val rLow2 = engine.update(38.9258, -119.9268, 8540, 20f, 18_000L, lifts, trails)
+        assertEquals("Starting Lower Mombo", rLow2.spokenAnnouncement)
+    }
+
+    @Test
+    fun skiSessionManager_serializesAndRestoresRecordedTrack() {
+        val pts = listOf(
+            TrackPoint(38.9174, -119.9024, 0.547f, 0.145f, 10040, 18.5f, 220f, 5f, 1000L),
+            TrackPoint(38.9220, -119.9010, 0.455f, 0.158f, 9720, 25.0f, 240f, 6f, 4000L)
+        )
+        val stats = SessionStats(isRecording = true, verticalDropFt = 320, distanceMiles = 0.42, maxSpeedMph = 25.0f)
+
+        val json = SkiSessionManager.serializeTrackJson(pts, stats)
+        val (restoredPts, restoredStats) = SkiSessionManager.deserializeTrackJson(json)
+
+        assertEquals(2, restoredPts.size)
+        assertEquals(38.9174, restoredPts[0].lat, 1e-6)
+        assertEquals(9720, restoredPts[1].elevFt)
+        assertEquals(320, restoredStats.verticalDropFt)
+        assertEquals(0.42, restoredStats.distanceMiles, 1e-4)
+        assertEquals(25.0f, restoredStats.maxSpeedMph, 1e-3f)
+    }
+}
