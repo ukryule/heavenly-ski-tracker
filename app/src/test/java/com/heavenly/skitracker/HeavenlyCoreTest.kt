@@ -1,6 +1,8 @@
 package com.heavenly.skitracker
 
 import com.heavenly.skitracker.data.LiftStatus
+import com.heavenly.skitracker.data.ResortId
+import com.heavenly.skitracker.data.SkiDayTrack
 import com.heavenly.skitracker.data.SkiLift
 import com.heavenly.skitracker.data.SkiTrail
 import com.heavenly.skitracker.data.TerrainStatusParser
@@ -215,5 +217,80 @@ class HeavenlyCoreTest {
         assertEquals(320, restoredStats.verticalDropFt)
         assertEquals(0.42, restoredStats.distanceMiles, 1e-4)
         assertEquals(25.0f, restoredStats.maxSpeedMph, 1e-3f)
+    }
+
+    @Test
+    fun northstarSplineAndTrails_areAccurateAndZigzagFree() {
+        val assetFile = File("src/main/assets/northstar_ski_data.json")
+        assertTrue("Bundled Northstar dataset should exist", assetFile.exists())
+
+        val root = JSONObject(assetFile.readText())
+        val gcpArr = root.getJSONArray("gcps")
+        assertTrue("Expected at least 30 Northstar GCPs", gcpArr.length() >= 30)
+
+        val gcps = (0 until gcpArr.length()).map { i ->
+            val o = gcpArr.getJSONObject(i)
+            ControlPoint(o.getString("name"), o.getDouble("lat"), o.getDouble("lon"), o.getDouble("u"), o.getDouble("v"))
+        }
+        val tps = ThinPlateSpline(gcps)
+        for (g in gcps) {
+            val (u, v) = tps.latLonToUv(g.lat, g.lon)
+            assertTrue("Northstar TPS error too high on ${g.name}", hypot(u - g.u, v - g.v) < 0.005)
+            val (lat2, lon2) = tps.uvToLatLon(u, v)
+            assertTrue(
+                "Northstar inverse TPS error too high on ${g.name}",
+                ThinPlateSpline.haversineMeters(g.lat, g.lon, lat2, lon2) < 25.0
+            )
+        }
+
+        val trails = root.getJSONArray("trails")
+        assertTrue(trails.length() >= 120)
+        for (i in 0 until trails.length()) {
+            val tr = trails.getJSONObject(i)
+            val coords = tr.getJSONArray("coords")
+            var sharpReversals = 0
+            for (j in 1 until coords.length() - 1) {
+                val p0 = coords.getJSONArray(j - 1)
+                val p1 = coords.getJSONArray(j)
+                val p2 = coords.getJSONArray(j + 1)
+                val v1x = p1.getDouble(0) - p0.getDouble(0)
+                val v1y = p1.getDouble(1) - p0.getDouble(1)
+                val v2x = p2.getDouble(0) - p1.getDouble(0)
+                val v2y = p2.getDouble(1) - p1.getDouble(1)
+                val l1 = hypot(v1x, v1y)
+                val l2 = hypot(v2x, v2y)
+                if (l1 > 1e-6 && l2 > 1e-6 && (v1x * v2x + v1y * v2y) / (l1 * l2) < -0.5) {
+                    sharpReversals++
+                }
+            }
+            assertTrue("Northstar trail ${tr.getString("displayName")} zigzagged", sharpReversals <= 2)
+        }
+    }
+
+    @Test
+    fun resortDetectionAndPerDayTracks_workForHeavenlyAndNorthstar() {
+        assertEquals(ResortId.HEAVENLY, ResortId.containing(38.9234, -119.9158))
+        assertEquals(ResortId.NORTHSTAR, ResortId.containing(39.2543, -120.1393))
+        assertNull(ResortId.containing(37.7749, -122.4194))
+
+        // Approaching Truckee (~8 km from Northstar) auto-detects Northstar
+        assertEquals(ResortId.NORTHSTAR, ResortId.detectNearby(39.3279, -120.1833))
+        // San Francisco does not trigger auto-detect
+        assertNull(ResortId.detectNearby(37.7749, -122.4194))
+
+        val day = SkiDayTrack(
+            key = "2026-12-26_northstar",
+            dateIso = "2026-12-26",
+            resortId = ResortId.NORTHSTAR,
+            points = listOf(TrackPoint(39.2414, -120.1396, 0.526f, 0.080f, 8610, 22f, 320f, 5f, 5000L)),
+            verticalDropFt = 1750,
+            distanceMiles = 2.4,
+            maxSpeedMph = 31.2f
+        )
+        val restored = SkiSessionManager.deserializeDayTrackJson(SkiSessionManager.serializeDayTrackJson(day))
+        assertEquals(ResortId.NORTHSTAR, restored.resortId)
+        assertEquals("2026-12-26", restored.dateIso)
+        assertEquals(1750, restored.verticalDropFt)
+        assertEquals(1, restored.points.size)
     }
 }

@@ -4,7 +4,9 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -25,6 +27,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.heavenly.skitracker.data.*
+import java.util.Locale
 
 @Composable
 fun MainScreen(
@@ -32,6 +35,7 @@ fun MainScreen(
     onRequestLocationPermission: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
+    val showDemoControls = (state.containingResort == null) && state.allowDemoWhenAway
 
     Box(
         modifier = Modifier
@@ -48,19 +52,19 @@ fun MainScreen(
             ) {
                 CircularProgressIndicator(color = SkiColors.StatusGroomed)
                 Spacer(modifier = Modifier.height(12.dp))
-                Text("Loading Heavenly Mountain Map...", color = SkiColors.SnowWhite)
+                Text("Loading ${state.activeResort.shortName} Map...", color = SkiColors.SnowWhite)
             }
             return@Box
         }
 
-        // 1. Active Map Canvas (Official 2026-2027 Trail Map OR OpenStreetMap Ski Map)
+        // 1. Active Map Canvas (Official Trail Map OR OpenStreetMap Ski Map)
         when (state.mapMode) {
             MapMode.OFFICIAL_MAP -> OfficialTrailMapView(
                 dataset = dataset,
                 overlayMode = state.overlayMode,
                 currentPoint = state.currentPoint,
-                isOutsideResort = state.isOutsideResort,
-                recordedTrack = state.recordedTrack,
+                isOutsideResort = state.isOutsideActiveResort,
+                visibleTracks = state.visibleTracks,
                 selectedFeature = state.selectedFeature,
                 focusTarget = state.focusTarget,
                 isDemoMode = state.isDemoMode,
@@ -73,7 +77,7 @@ fun MainScreen(
                 overlayMode = state.overlayMode,
                 tileStyle = state.osmTileStyle,
                 currentPoint = state.currentPoint,
-                recordedTrack = state.recordedTrack,
+                visibleTracks = state.visibleTracks,
                 selectedFeature = state.selectedFeature,
                 focusTarget = state.focusTarget,
                 isDemoMode = state.isDemoMode,
@@ -96,18 +100,28 @@ fun MainScreen(
                 mapMode = state.mapMode,
                 isRefreshing = state.isRefreshingStatus,
                 isDemoMode = state.isDemoMode,
-                showDemoButton = !state.isRealLocationAtHeavenly,
+                showDemoButton = showDemoControls,
                 onSelectMapMode = viewModel::setMapMode,
+                onOpenMenu = { viewModel.setShowMenuSheet(true) },
                 onRefresh = viewModel::refreshLiveStatus,
                 onToggleDemo = viewModel::toggleDemoMode
             )
 
-            // Secondary quick-filter pills row
+            // Secondary quick-filter pills row (horizontally scrollable for compact phones)
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                // Quick Resort pill (opens Resort/Tracks/Settings menu!)
+                SmallOverlayChip(
+                    icon = Icons.Default.Landscape,
+                    label = "${state.activeResort.shortName} ▾",
+                    tint = SkiColors.HeavenlyRed,
+                    onClick = { viewModel.setShowMenuSheet(true) }
+                )
                 SmallOverlayChip(
                     icon = Icons.Default.Layers,
                     label = state.overlayMode.label,
@@ -131,7 +145,6 @@ fun MainScreen(
                     label = "Legend",
                     onClick = { viewModel.setShowLegendDialog(true) }
                 )
-                Spacer(modifier = Modifier.weight(1f))
                 if (state.isDemoMode) {
                     Surface(
                         color = SkiColors.TrackGold.copy(alpha = 0.92f),
@@ -160,6 +173,7 @@ fun MainScreen(
                 }
             }
 
+            // Spoken run announcement banner
             AnimatedVisibility(visible = state.lastAnnouncementBanner != null) {
                 state.lastAnnouncementBanner?.let { spoken ->
                     Surface(
@@ -192,8 +206,8 @@ fun MainScreen(
                 }
             }
 
-            // Helpful banner if user's real GPS is currently outside Heavenly or permission missing
-            if (!state.isDemoMode && (state.isOutsideResort || !state.hasLocationPermission)) {
+            // Helpful banner when permission missing OR away from resort (respecting Demo preference!)
+            if (!state.isDemoMode && (!state.hasLocationPermission || (state.isOutsideActiveResort && showDemoControls))) {
                 Surface(
                     color = SkiColors.NavySurface.copy(alpha = 0.92f),
                     shape = RoundedCornerShape(12.dp),
@@ -214,9 +228,9 @@ fun MainScreen(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
                             text = if (!state.hasLocationPermission) {
-                                "Enable GPS to track your runs at Heavenly, or try Demo Ski mode."
+                                "Enable GPS to track your runs and auto-detect Heavenly or Northstar."
                             } else {
-                                "You're currently away from Heavenly — tap Demo to simulate skiing!"
+                                "Away from ${state.activeResort.shortName} — try Demo or disable Demo in Menu."
                             },
                             color = SkiColors.SnowWhite,
                             fontSize = 11.5.sp,
@@ -255,7 +269,7 @@ fun MainScreen(
             }
         }
 
-        // 3. Right-side Floating Action Stack (Status Sheet, Center on Me, Record Track)
+        // 3. Right-side Floating Action Stack (Status List, Tracks/Menu, Center on Me, Record)
         Column(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
@@ -269,6 +283,18 @@ fun MainScreen(
                 contentColor = SkiColors.SnowWhite
             ) {
                 Icon(Icons.AutoMirrored.Filled.List, contentDescription = "Lifts & Trails Status")
+            }
+
+            SmallFloatingActionButton(
+                onClick = { viewModel.setShowMenuSheet(true) },
+                containerColor = if (state.showTracksOnMap && state.visibleTracks.isNotEmpty()) {
+                    SkiColors.NavyCard
+                } else {
+                    SkiColors.NavySurface.copy(alpha = 0.95f)
+                },
+                contentColor = SkiColors.StatusGroomed
+            ) {
+                Icon(Icons.Default.Tune, contentDescription = "Resorts, Tracks & Settings")
             }
 
             SmallFloatingActionButton(
@@ -295,16 +321,6 @@ fun MainScreen(
                     contentDescription = if (state.stats.isRecording) "Pause track recording" else "Start track recording"
                 )
             }
-
-            if (state.recordedTrack.isNotEmpty()) {
-                SmallFloatingActionButton(
-                    onClick = { viewModel.setShowClearTrackDialog(true) },
-                    containerColor = SkiColors.NavySurface.copy(alpha = 0.95f),
-                    contentColor = SkiColors.SlateMuted
-                ) {
-                    Icon(Icons.Default.DeleteOutline, contentDescription = "Clear recorded track")
-                }
-            }
         }
 
         // 4. Bottom Stack: Selected Run/Lift Card + Live Ski Telemetry Bar
@@ -329,7 +345,7 @@ fun MainScreen(
                 dataset = dataset,
                 nearest = state.nearestContext,
                 stats = state.stats,
-                hasFix = state.currentPoint != null && !state.isOutsideResort,
+                hasFix = state.currentPoint != null && !state.isOutsideActiveResort,
                 onOpenDirectory = { viewModel.setShowStatusSheet(true) }
             )
         }
@@ -346,35 +362,35 @@ fun MainScreen(
         )
     }
 
-    // Legend Dialog
-    if (state.showLegendDialog) {
-        LegendDialog(onDismiss = { viewModel.setShowLegendDialog(false) })
+    // Resorts, Per-Day Tracks & Settings Menu Sheet
+    if (state.showMenuSheet) {
+        TracksAndSettingsSheet(
+            activeResort = state.activeResort,
+            detectedNearbyResort = state.detectedNearbyResort,
+            savedDays = state.savedDays,
+            showTracksOnMap = state.showTracksOnMap,
+            hiddenTrackKeys = state.hiddenTrackKeys,
+            allowDemoWhenAway = state.allowDemoWhenAway,
+            voiceEnabled = state.voiceAnnouncementsEnabled,
+            isRecording = state.stats.isRecording,
+            onSelectResort = viewModel::selectResort,
+            onToggleShowTracks = viewModel::setShowTracksOnMap,
+            onToggleTrackDay = viewModel::setTrackDayVisible,
+            onShowAllTracks = viewModel::showAllTrackDays,
+            onShowTodayOnly = viewModel::showOnlyTodayTracks,
+            onDeleteTrackDay = viewModel::deleteTrackDay,
+            onToggleAllowDemo = viewModel::setAllowDemoWhenAway,
+            onToggleVoice = viewModel::toggleVoiceAnnouncements,
+            onToggleRecording = viewModel::toggleRecording,
+            onDismiss = { viewModel.setShowMenuSheet(false) }
+        )
     }
 
-    // Clear Recorded Track Confirmation
-    if (state.showClearTrackDialog) {
-        AlertDialog(
-            onDismissRequest = { viewModel.setShowClearTrackDialog(false) },
-            containerColor = SkiColors.NavySurface,
-            titleContentColor = SkiColors.SnowWhite,
-            textContentColor = SkiColors.SnowWhite,
-            title = { Text("Clear Recorded Ski Track?", fontWeight = FontWeight.Bold) },
-            text = {
-                Text(
-                    "This clears your saved GPS track (${state.recordedTrack.size} points, ${state.stats.verticalDropFt}' vertical) and starts a fresh session.",
-                    color = SkiColors.SlateMuted
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { viewModel.clearTrack() }) {
-                    Text("Clear", color = SkiColors.HeavenlyRed, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { viewModel.setShowClearTrackDialog(false) }) {
-                    Text("Keep", color = SkiColors.StatusGroomed)
-                }
-            }
+    // Legend Dialog
+    if (state.showLegendDialog) {
+        LegendDialog(
+            resortName = state.activeResort.shortName,
+            onDismiss = { viewModel.setShowLegendDialog(false) }
         )
     }
 }
@@ -387,6 +403,7 @@ private fun TopMapHeaderBar(
     isDemoMode: Boolean,
     showDemoButton: Boolean,
     onSelectMapMode: (MapMode) -> Unit,
+    onOpenMenu: () -> Unit,
     onRefresh: () -> Unit,
     onToggleDemo: () -> Unit
 ) {
@@ -402,6 +419,19 @@ private fun TopMapHeaderBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                // Menu / Tracks / Resort Switcher button
+                IconButton(
+                    onClick = onOpenMenu,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Menu,
+                        contentDescription = "Menu: Resorts, Tracks & Settings",
+                        tint = SkiColors.SnowWhite,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+
                 // Map Mode Segmented Switcher
                 Row(
                     modifier = Modifier
@@ -432,7 +462,7 @@ private fun TopMapHeaderBar(
                     }
                 }
 
-                // Demo Ski Simulator toggle (automatically hidden when physically on Heavenly)
+                // Demo Ski Simulator toggle (hidden when on mountain OR disabled in Menu)
                 if (showDemoButton) {
                     Surface(
                         color = if (isDemoMode) SkiColors.TrackGold else SkiColors.NavyCard,
@@ -449,7 +479,7 @@ private fun TopMapHeaderBar(
                     }
                 }
 
-                // Refresh live skiheavenly.com status
+                // Refresh live resort status
                 IconButton(
                     onClick = onRefresh,
                     enabled = !isRefreshing,
@@ -676,7 +706,7 @@ private fun LiveTelemetryBar(
                         Text(
                             text = nearest?.let {
                                 (if (it.isLift) "Near Lift: " else "On Run: ") + it.label
-                            } ?: "On Heavenly Mountain",
+                            } ?: "On ${dataset.resortId.displayName}",
                             color = SkiColors.SnowWhite,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
@@ -702,13 +732,14 @@ private fun LiveTelemetryBar(
                         if (stats.isRecording || stats.verticalDropFt > 0) {
                             StatMini(if (stats.isRecording) "● VERT" else "VERT", "${stats.verticalDropFt}'")
                             if (stats.distanceMiles >= 0.1) {
-                                StatMini("DIST", String.format(java.util.Locale.US, "%.1f mi", stats.distanceMiles))
+                                StatMini("DIST", String.format(Locale.US, "%.1f mi", stats.distanceMiles))
                             }
                         }
                     }
                 }
             }
         } else {
+            val uniqueRuns = dataset.trails.distinctBy { it.officialName ?: it.displayName }.size
             Row(
                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -716,13 +747,13 @@ private fun LiveTelemetryBar(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Tap any lift or run on the map",
+                        text = "${dataset.resortId.displayName} · Tap any lift or run",
                         color = SkiColors.SnowWhite,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                     Text(
-                        text = "Or tap here to search all ${dataset.lifts.size} lifts & 113 runs",
+                        text = "Tap here to search all ${dataset.lifts.size} lifts & $uniqueRuns runs",
                         color = SkiColors.SlateMuted,
                         fontSize = 11.sp
                     )
@@ -742,13 +773,13 @@ private fun StatMini(label: String, value: String) {
 }
 
 @Composable
-private fun LegendDialog(onDismiss: () -> Unit) {
+private fun LegendDialog(resortName: String, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = SkiColors.NavySurface,
         titleContentColor = SkiColors.SnowWhite,
         textContentColor = SkiColors.SnowWhite,
-        title = { Text("Trail & Lift Status Legend", fontWeight = FontWeight.Bold) },
+        title = { Text("$resortName Legend", fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 LegendItem(SkiColors.StatusGroomed, "★ Open & Groomed", "Bright cyan corduroy glow + ★ badge")
@@ -761,7 +792,7 @@ private fun LegendDialog(onDismiss: () -> Unit) {
                 LegendItem(SkiColors.StatusScheduled, "Lift Scheduled / Hold", "Amber / orange lift line")
                 LegendItem(SkiColors.StatusClosed, "Lift Closed", "Dashed red lift line")
                 HorizontalDivider(color = SkiColors.NavyCard)
-                LegendItem(SkiColors.GpsBlue, "Your Live GPS Location", "Warped onto the official map via 51-point Thin-Plate Spline")
+                LegendItem(SkiColors.GpsBlue, "Your Live GPS Location", "Warped onto the official trail map via Thin-Plate Spline")
             }
         },
         confirmButton = {

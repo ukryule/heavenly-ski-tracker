@@ -42,14 +42,20 @@ data class SkiUiState(
     val isLoading: Boolean = true,
     val isRefreshingStatus: Boolean = false,
     val statusError: String? = null,
+    val activeResort: ResortId = ResortId.HEAVENLY,
     val dataset: ResortDataset? = null,
     val mapMode: MapMode = MapMode.OFFICIAL_MAP,
     val overlayMode: OverlayMode = OverlayMode.ALL_STATUS,
     val osmTileStyle: OsmTileStyle = OsmTileStyle.ESRI_TOPO,
     val currentPoint: TrackPoint? = null,
-    val isRealLocationAtHeavenly: Boolean = false,
-    val isOutsideResort: Boolean = false,
-    val recordedTrack: List<TrackPoint> = emptyList(),
+    val detectedNearbyResort: ResortId? = null,
+    val containingResort: ResortId? = null,
+    val isOutsideActiveResort: Boolean = false,
+    val savedDays: List<SkiDayTrack> = emptyList(),
+    val visibleTracks: List<RenderTrack> = emptyList(),
+    val showTracksOnMap: Boolean = true,
+    val hiddenTrackKeys: Set<String> = emptySet(),
+    val allowDemoWhenAway: Boolean = true,
     val stats: SessionStats = SessionStats(isRecording = true),
     val nearestContext: NearestContext? = null,
     val selectedFeature: SelectedFeature? = null,
@@ -58,8 +64,8 @@ data class SkiUiState(
     val isDemoPlaying: Boolean = false,
     val followUser: Boolean = false,
     val showStatusSheet: Boolean = false,
+    val showMenuSheet: Boolean = false,
     val showLegendDialog: Boolean = false,
-    val showClearTrackDialog: Boolean = false,
     val hasLocationPermission: Boolean = false,
     val voiceAnnouncementsEnabled: Boolean = true,
     val lastAnnouncementBanner: String? = null
@@ -68,13 +74,17 @@ data class SkiUiState(
 class SkiViewModel(application: Application) : AndroidViewModel(application) {
 
     private val repository = HeavenlyRepository(application.applicationContext)
+    private val loadedDatasets = mutableMapOf<ResortId, ResortDataset>()
     private val demoAnnouncer = RunAnnouncerEngine()
     private var demoJob: Job? = null
     private var bannerClearJob: Job? = null
     private var demoIndex = 0
+    private var demoTrack = emptyList<TrackPoint>()
     private var demoLastElevFt: Int? = null
     private var demoLastLatLon: Pair<Double, Double>? = null
     private var lastShownAnnouncementTs = 0L
+    private var userManuallySelectedResort = false
+    private var lastAutoSelectedResort: ResortId? = null
 
     private val _uiState = MutableStateFlow(SkiUiState())
     val uiState: StateFlow<SkiUiState> = _uiState.asStateFlow()
@@ -86,16 +96,45 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun loadInitialData() {
         viewModelScope.launch {
-            val bundled = repository.loadBundledDataset()
-            SkiSessionManager.ensureInitialized(getApplication(), bundled)
+            SkiSessionManager.ensureInitialized(getApplication())
+            val startResort = SkiSessionManager.getLastSelectedResort()
+            val ds = repository.loadBundledDataset(startResort)
+            loadedDatasets[startResort] = ds
+            SkiSessionManager.registerDataset(ds)
+
+            // Preload the other resort in background for instant switching & auto-detect
+            launch {
+                for (other in ResortId.entries) {
+                    if (other != startResort) {
+                        runCatching {
+                            val otherDs = repository.loadBundledDataset(other)
+                            loadedDatasets[other] = otherDs
+                            SkiSessionManager.registerDataset(otherDs)
+                        }
+                    }
+                }
+            }
+
             val snap = SkiSessionManager.state.value
             _uiState.update {
                 it.copy(
                     isLoading = false,
-                    dataset = bundled,
-                    recordedTrack = if (!it.isDemoMode) snap.recordedTrack else it.recordedTrack,
+                    activeResort = startResort,
+                    dataset = ds,
+                    savedDays = snap.savedDays,
+                    showTracksOnMap = snap.showTracksOnMap,
+                    hiddenTrackKeys = snap.hiddenTrackKeys,
+                    allowDemoWhenAway = snap.allowDemoWhenAway,
+                    voiceAnnouncementsEnabled = snap.voiceAnnouncementsEnabled,
                     stats = if (!it.isDemoMode) snap.stats else it.stats,
-                    voiceAnnouncementsEnabled = snap.voiceAnnouncementsEnabled
+                    visibleTracks = computeVisibleTracks(
+                        activeResort = startResort,
+                        savedDays = snap.savedDays,
+                        showTracks = snap.showTracksOnMap,
+                        hiddenKeys = snap.hiddenTrackKeys,
+                        isDemo = false,
+                        demoPoints = emptyList()
+                    )
                 )
             }
             refreshLiveStatus()
@@ -105,14 +144,24 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
     private fun observeLiveSession() {
         viewModelScope.launch {
             SkiSessionManager.state.collect { snap ->
-                // If user is physically on Heavenly, automatically turn off Demo mode and hide it!
-                if (snap.isRealLocationAtHeavenly && _uiState.value.isDemoMode) {
-                    demoJob?.cancel()
-                    demoJob = null
-                    _uiState.update { it.copy(isDemoMode = false, isDemoPlaying = false) }
+                // Auto-select resort when GPS is near one (unless user explicitly switched away in this session)
+                val nearby = snap.detectedNearbyResort
+                if (nearby != null && nearby != _uiState.value.activeResort) {
+                    val shouldAutoSwitch = !userManuallySelectedResort ||
+                        (snap.containingResort != null && snap.containingResort != lastAutoSelectedResort)
+                    if (shouldAutoSwitch) {
+                        lastAutoSelectedResort = nearby
+                        switchToResortInternal(nearby, isManual = false)
+                    }
+                }
+
+                // Exit Demo mode automatically if physically on ANY supported mountain OR user disabled Demo
+                if ((snap.containingResort != null || !snap.allowDemoWhenAway) && _uiState.value.isDemoMode) {
+                    stopDemoInternal()
                 }
 
                 val isDemo = _uiState.value.isDemoMode
+                val active = _uiState.value.activeResort
                 if (!isDemo) {
                     snap.lastAnnouncement?.let { (text, ts) ->
                         if (ts > lastShownAnnouncementTs) {
@@ -121,9 +170,18 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
+                    val onActiveResort = snap.containingResort == active
+                    val activeDayStats = snap.savedDays
+                        .firstOrNull { it.resortId == active && it.dateIso == SkiSessionManager.todayDateIso() }
+                    val displayStats = snap.stats.copy(
+                        verticalDropFt = activeDayStats?.verticalDropFt ?: if (onActiveResort) snap.stats.verticalDropFt else 0,
+                        distanceMiles = activeDayStats?.distanceMiles ?: if (onActiveResort) snap.stats.distanceMiles else 0.0,
+                        maxSpeedMph = activeDayStats?.maxSpeedMph ?: snap.stats.maxSpeedMph
+                    )
+
                     _uiState.update { st ->
                         val pt = snap.currentPoint
-                        val maybeFocus = if (st.followUser && pt != null && snap.isRealLocationAtHeavenly) {
+                        val maybeFocus = if (st.followUser && pt != null && onActiveResort) {
                             FocusTarget(
                                 lat = pt.lat,
                                 lon = pt.lon,
@@ -136,24 +194,99 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
 
                         st.copy(
                             currentPoint = pt,
-                            isRealLocationAtHeavenly = snap.isRealLocationAtHeavenly,
-                            isOutsideResort = snap.isOutsideResort,
-                            recordedTrack = snap.recordedTrack,
-                            stats = snap.stats,
-                            nearestContext = snap.nearestContext,
+                            detectedNearbyResort = snap.detectedNearbyResort,
+                            containingResort = snap.containingResort,
+                            isOutsideActiveResort = !onActiveResort,
+                            savedDays = snap.savedDays,
+                            showTracksOnMap = snap.showTracksOnMap,
+                            hiddenTrackKeys = snap.hiddenTrackKeys,
+                            allowDemoWhenAway = snap.allowDemoWhenAway,
+                            visibleTracks = computeVisibleTracks(
+                                activeResort = active,
+                                savedDays = snap.savedDays,
+                                showTracks = snap.showTracksOnMap,
+                                hiddenKeys = snap.hiddenTrackKeys,
+                                isDemo = false,
+                                demoPoints = emptyList()
+                            ),
+                            stats = displayStats,
+                            nearestContext = if (onActiveResort) snap.nearestContext else null,
                             voiceAnnouncementsEnabled = snap.voiceAnnouncementsEnabled,
                             focusTarget = maybeFocus
                         )
                     }
                 } else {
-                    _uiState.update {
-                        it.copy(
-                            isRealLocationAtHeavenly = snap.isRealLocationAtHeavenly,
+                    _uiState.update { st ->
+                        st.copy(
+                            detectedNearbyResort = snap.detectedNearbyResort,
+                            containingResort = snap.containingResort,
+                            savedDays = snap.savedDays,
+                            showTracksOnMap = snap.showTracksOnMap,
+                            hiddenTrackKeys = snap.hiddenTrackKeys,
+                            allowDemoWhenAway = snap.allowDemoWhenAway,
+                            visibleTracks = computeVisibleTracks(
+                                activeResort = active,
+                                savedDays = snap.savedDays,
+                                showTracks = snap.showTracksOnMap,
+                                hiddenKeys = snap.hiddenTrackKeys,
+                                isDemo = true,
+                                demoPoints = demoTrack
+                            ),
                             voiceAnnouncementsEnabled = snap.voiceAnnouncementsEnabled
                         )
                     }
                 }
             }
+        }
+    }
+
+    fun selectResort(resort: ResortId) {
+        if (resort == _uiState.value.activeResort) return
+        userManuallySelectedResort = true
+        switchToResortInternal(resort, isManual = true)
+    }
+
+    private fun switchToResortInternal(resort: ResortId, isManual: Boolean) {
+        viewModelScope.launch {
+            if (_uiState.value.isDemoMode) {
+                stopDemoInternal()
+            }
+            val ds = loadedDatasets[resort] ?: repository.loadBundledDataset(resort).also {
+                loadedDatasets[resort] = it
+                SkiSessionManager.registerDataset(it)
+            }
+            if (isManual) {
+                SkiSessionManager.saveLastSelectedResort(resort)
+            }
+            val snap = SkiSessionManager.state.value
+            val onActive = snap.containingResort == resort
+            _uiState.update { st ->
+                st.copy(
+                    activeResort = resort,
+                    dataset = ds,
+                    selectedFeature = null,
+                    statusError = null,
+                    isOutsideActiveResort = !onActive,
+                    nearestContext = if (onActive) snap.nearestContext else null,
+                    visibleTracks = computeVisibleTracks(
+                        activeResort = resort,
+                        savedDays = snap.savedDays,
+                        showTracks = snap.showTracksOnMap,
+                        hiddenKeys = snap.hiddenTrackKeys,
+                        isDemo = false,
+                        demoPoints = emptyList()
+                    ),
+                    focusTarget = FocusTarget(
+                        lat = resort.centerLat,
+                        lon = resort.centerLon,
+                        u = 0.5f,
+                        v = 0.5f,
+                        zoomOfficial = 1.15f,
+                        zoomOsm = 14.0
+                    )
+                )
+            }
+            refreshLiveStatus()
         }
     }
 
@@ -164,19 +297,24 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(isRefreshingStatus = true, statusError = null) }
             val result = repository.fetchLiveStatus(current)
             result.onSuccess { updated ->
-                SkiSessionManager.updateDataset(updated)
-                val refreshedSelection = when (val sel = _uiState.value.selectedFeature) {
-                    is SelectedFeature.Lift -> updated.lifts.find { it.id == sel.lift.id }?.let { SelectedFeature.Lift(it) }
-                    is SelectedFeature.Trail -> updated.trails.find { it.id == sel.trail.id }?.let { SelectedFeature.Trail(it) }
-                    null -> null
-                }
-                _uiState.update {
-                    it.copy(
-                        dataset = updated,
-                        selectedFeature = refreshedSelection,
-                        isRefreshingStatus = false,
-                        statusError = null
-                    )
+                loadedDatasets[updated.resortId] = updated
+                SkiSessionManager.registerDataset(updated)
+                if (_uiState.value.activeResort == updated.resortId) {
+                    val refreshedSelection = when (val sel = _uiState.value.selectedFeature) {
+                        is SelectedFeature.Lift -> updated.lifts.find { it.id == sel.lift.id }?.let { SelectedFeature.Lift(it) }
+                        is SelectedFeature.Trail -> updated.trails.find { it.id == sel.trail.id }?.let { SelectedFeature.Trail(it) }
+                        null -> null
+                    }
+                    _uiState.update {
+                        it.copy(
+                            dataset = updated,
+                            selectedFeature = refreshedSelection,
+                            isRefreshingStatus = false,
+                            statusError = null
+                        )
+                    }
+                } else {
+                    _uiState.update { it.copy(isRefreshingStatus = false) }
                 }
             }.onFailure { err ->
                 _uiState.update {
@@ -192,14 +330,11 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
     fun onLocationPermissionResult(granted: Boolean) {
         _uiState.update { it.copy(hasLocationPermission = granted) }
         if (granted) {
-            // Always start the foreground GPS service so tracking & voice run even in background
             SkiTrackingService.start(getApplication())
         }
     }
 
-    fun setMapMode(mode: MapMode) {
-        _uiState.update { it.copy(mapMode = mode) }
-    }
+    fun setMapMode(mode: MapMode) = _uiState.update { it.copy(mapMode = mode) }
 
     fun cycleOverlayMode() {
         val modes = OverlayMode.entries
@@ -213,16 +348,21 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(osmTileStyle = next) }
     }
 
-    fun setShowStatusSheet(show: Boolean) {
-        _uiState.update { it.copy(showStatusSheet = show) }
-    }
+    fun setShowStatusSheet(show: Boolean) = _uiState.update { it.copy(showStatusSheet = show) }
+    fun setShowMenuSheet(show: Boolean) = _uiState.update { it.copy(showMenuSheet = show) }
+    fun setShowLegendDialog(show: Boolean) = _uiState.update { it.copy(showLegendDialog = show) }
 
-    fun setShowLegendDialog(show: Boolean) {
-        _uiState.update { it.copy(showLegendDialog = show) }
-    }
+    fun setShowTracksOnMap(show: Boolean) = SkiSessionManager.setShowTracksOnMap(show)
+    fun setTrackDayVisible(key: String, visible: Boolean) = SkiSessionManager.setTrackDayVisible(key, visible)
+    fun showAllTrackDays() = SkiSessionManager.showAllTrackDays()
+    fun showOnlyTodayTracks() = SkiSessionManager.showOnlyTodayTracks()
+    fun deleteTrackDay(key: String) = SkiSessionManager.deleteTrackDay(key)
 
-    fun setShowClearTrackDialog(show: Boolean) {
-        _uiState.update { it.copy(showClearTrackDialog = show) }
+    fun setAllowDemoWhenAway(allow: Boolean) {
+        SkiSessionManager.setAllowDemoWhenAway(allow)
+        if (!allow && _uiState.value.isDemoMode) {
+            stopDemoInternal()
+        }
     }
 
     fun toggleVoiceAnnouncements() {
@@ -263,8 +403,9 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun centerOnUser() {
-        val pt = _uiState.value.currentPoint
-        if (pt != null && !_uiState.value.isOutsideResort) {
+        val st = _uiState.value
+        val pt = st.currentPoint
+        if (pt != null && !st.isOutsideActiveResort) {
             _uiState.update {
                 it.copy(
                     followUser = true,
@@ -279,15 +420,16 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         } else {
+            val r = st.activeResort
             _uiState.update {
                 it.copy(
                     focusTarget = FocusTarget(
-                        lat = 38.928,
-                        lon = -119.910,
+                        lat = r.centerLat,
+                        lon = r.centerLon,
                         u = 0.50f,
                         v = 0.45f,
-                        zoomOfficial = 1.6f,
-                        zoomOsm = 13.8
+                        zoomOfficial = 1.4f,
+                        zoomOsm = 14.0
                     )
                 )
             }
@@ -306,61 +448,57 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun clearTrack() {
-        if (_uiState.value.isDemoMode) {
-            demoLastElevFt = null
-            demoLastLatLon = null
-            _uiState.update {
-                it.copy(
-                    recordedTrack = emptyList(),
-                    stats = SessionStats(isRecording = it.stats.isRecording),
-                    showClearTrackDialog = false
-                )
-            }
-        } else {
-            SkiSessionManager.clearRecordedTrack()
-            _uiState.update { it.copy(showClearTrackDialog = false) }
-        }
-    }
-
     fun toggleDemoMode() {
-        // Never allow entering demo mode while physically on Heavenly
-        if (_uiState.value.isRealLocationAtHeavenly) return
-
-        val enteringDemo = !_uiState.value.isDemoMode
-        demoAnnouncer.reset()
-        if (enteringDemo) {
+        val st = _uiState.value
+        if (st.containingResort != null || !st.allowDemoWhenAway) return
+        if (!st.isDemoMode) {
+            demoAnnouncer.reset()
             demoIndex = 0
+            demoTrack = emptyList()
             demoLastElevFt = null
             demoLastLatLon = null
             _uiState.update {
                 it.copy(
                     isDemoMode = true,
                     isDemoPlaying = true,
-                    isOutsideResort = false,
-                    recordedTrack = emptyList(),
+                    isOutsideActiveResort = false,
                     stats = SessionStats(isRecording = true),
                     followUser = true,
-                    lastAnnouncementBanner = null
+                    lastAnnouncementBanner = null,
+                    visibleTracks = emptyList()
                 )
             }
             startDemoLoop()
         } else {
-            demoJob?.cancel()
-            demoJob = null
-            val snap = SkiSessionManager.state.value
-            _uiState.update {
-                it.copy(
-                    isDemoMode = false,
-                    isDemoPlaying = false,
-                    currentPoint = snap.currentPoint,
-                    isOutsideResort = snap.isOutsideResort,
-                    recordedTrack = snap.recordedTrack,
-                    stats = snap.stats,
-                    nearestContext = snap.nearestContext,
-                    lastAnnouncementBanner = null
+            stopDemoInternal()
+        }
+    }
+
+    private fun stopDemoInternal() {
+        demoJob?.cancel()
+        demoJob = null
+        demoTrack = emptyList()
+        val snap = SkiSessionManager.state.value
+        val active = _uiState.value.activeResort
+        val onActive = snap.containingResort == active
+        _uiState.update {
+            it.copy(
+                isDemoMode = false,
+                isDemoPlaying = false,
+                currentPoint = snap.currentPoint,
+                isOutsideActiveResort = !onActive,
+                stats = snap.stats,
+                nearestContext = if (onActive) snap.nearestContext else null,
+                lastAnnouncementBanner = null,
+                visibleTracks = computeVisibleTracks(
+                    activeResort = active,
+                    savedDays = snap.savedDays,
+                    showTracks = snap.showTracksOnMap,
+                    hiddenKeys = snap.hiddenTrackKeys,
+                    isDemo = false,
+                    demoPoints = emptyList()
                 )
-            }
+            )
         }
     }
 
@@ -373,7 +511,7 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
 
     fun teleportDemoToUv(u: Float, v: Float) {
         if (!_uiState.value.isDemoMode) return
-        val spline = SkiSessionManager.getSpline() ?: return
+        val spline = SkiSessionManager.getSpline(_uiState.value.activeResort) ?: return
         val (lat, lon) = spline.uvToLatLon(u, v)
         teleportDemoToLatLon(lat, lon)
     }
@@ -425,7 +563,8 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun ingestDemoReading(reading: LiveGpsReading, bypassDebounce: Boolean) {
-        val spline = SkiSessionManager.getSpline() ?: return
+        val active = _uiState.value.activeResort
+        val spline = SkiSessionManager.getSpline(active) ?: return
         val (u, v) = spline.latLonToUv(reading.lat, reading.lon)
         val pt = TrackPoint(
             lat = reading.lat,
@@ -440,7 +579,6 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
         )
 
         val currentStats = _uiState.value.stats
-        var newTrack = _uiState.value.recordedTrack
         var updatedStats = currentStats.copy(
             currentElevFt = pt.elevFt,
             currentSpeedMph = pt.speedMph
@@ -462,7 +600,7 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
                     distanceMiles = currentStats.distanceMiles + addMiles,
                     maxSpeedMph = maxOf(currentStats.maxSpeedMph, pt.speedMph)
                 )
-                newTrack = (newTrack + pt).takeLast(1500)
+                demoTrack = (demoTrack + pt).takeLast(1500)
                 demoLastElevFt = pt.elevFt
                 demoLastLatLon = pt.lat to pt.lon
             }
@@ -532,13 +670,59 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
 
             st.copy(
                 currentPoint = pt,
-                isOutsideResort = false,
-                recordedTrack = newTrack,
+                isOutsideActiveResort = false,
                 stats = updatedStats,
                 nearestContext = nearest,
-                focusTarget = maybeFocus
+                focusTarget = maybeFocus,
+                visibleTracks = computeVisibleTracks(
+                    activeResort = active,
+                    savedDays = st.savedDays,
+                    showTracks = st.showTracksOnMap,
+                    hiddenKeys = st.hiddenTrackKeys,
+                    isDemo = true,
+                    demoPoints = demoTrack
+                )
             )
         }
+    }
+
+    private fun computeVisibleTracks(
+        activeResort: ResortId,
+        savedDays: List<SkiDayTrack>,
+        showTracks: Boolean,
+        hiddenKeys: Set<String>,
+        isDemo: Boolean,
+        demoPoints: List<TrackPoint>
+    ): List<RenderTrack> {
+        if (!showTracks) return emptyList()
+        val list = mutableListOf<RenderTrack>()
+        val today = SkiSessionManager.todayDateIso()
+        val resortDays = savedDays.filter { it.resortId == activeResort }
+        // Draw older days first, today on top
+        resortDays.asReversed().forEachIndexed { revIdx, day ->
+            val origIdx = resortDays.size - 1 - revIdx
+            if (day.key !in hiddenKeys && day.points.size >= 2) {
+                list.add(
+                    RenderTrack(
+                        key = day.key,
+                        points = day.points,
+                        colorArgb = TrackPalette.colorForDay(day.dateIso, origIdx),
+                        isToday = day.dateIso == today
+                    )
+                )
+            }
+        }
+        if (isDemo && demoPoints.size >= 2) {
+            list.add(
+                RenderTrack(
+                    key = "demo",
+                    points = demoPoints,
+                    colorArgb = TrackPalette.TODAY_GOLD,
+                    isToday = true
+                )
+            )
+        }
+        return list
     }
 
     private fun showAnnouncementBanner(text: String) {
@@ -551,7 +735,7 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun estimateElevationFt(lat: Double, lon: Double): Int {
-        val ds = _uiState.value.dataset ?: return 8500
+        val ds = _uiState.value.dataset ?: return 8000
         var weightedElev = 0.0
         var weightSum = 0.0
         for (lodge in ds.lodges) {
@@ -560,7 +744,7 @@ class SkiViewModel(application: Application) : AndroidViewModel(application) {
             weightedElev += w * lodge.elevFt
             weightSum += w
         }
-        return if (weightSum > 0) (weightedElev / weightSum).toInt() else 8500
+        return if (weightSum > 0) (weightedElev / weightSum).toInt() else 8000
     }
 
     private fun computeBearing(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Float {

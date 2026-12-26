@@ -1,6 +1,7 @@
 package com.heavenly.skitracker.service
 
 import android.content.Context
+import android.content.SharedPreferences
 import com.heavenly.skitracker.data.*
 import com.heavenly.skitracker.geo.RunAnnouncerEngine
 import com.heavenly.skitracker.geo.ThinPlateSpline
@@ -16,13 +17,19 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 data class LiveSessionSnapshot(
     val currentPoint: TrackPoint? = null,
-    val isRealLocationAtHeavenly: Boolean = false,
-    val isOutsideResort: Boolean = false,
-    val recordedTrack: List<TrackPoint> = emptyList(),
+    val detectedNearbyResort: ResortId? = null,
+    val containingResort: ResortId? = null,
+    val savedDays: List<SkiDayTrack> = emptyList(),
+    val showTracksOnMap: Boolean = true,
+    val hiddenTrackKeys: Set<String> = emptySet(),
+    val allowDemoWhenAway: Boolean = true,
     val stats: SessionStats = SessionStats(isRecording = true),
     val nearestContext: NearestContext? = null,
     val voiceAnnouncementsEnabled: Boolean = true,
@@ -30,15 +37,21 @@ data class LiveSessionSnapshot(
 )
 
 /**
- * Process-scoped ski tracking session manager owned by the app process and driven
- * directly by [SkiTrackingService]. Because GPS ingestion, track recording, disk
- * persistence, and TextToSpeech run announcements all happen here rather than only
- * inside the Activity ViewModel, tracking + recording + voice alerts keep running
- * reliably in the background with the screen locked in your ski jacket.
+ * Process-scoped multi-resort ski session manager driven directly by [SkiTrackingService].
+ * Handles background GPS tracking, per-day/per-resort track persistence, track visibility
+ * preferences, Demo-mode preference, and offline Text-to-Speech run announcements.
  */
 object SkiSessionManager {
 
-    private const val TRACK_FILE_NAME = "heavenly_track_current.json"
+    private const val PREFS_NAME = "tahoe_ski_prefs"
+    private const val KEY_SHOW_TRACKS = "show_tracks_on_map"
+    private const val KEY_HIDDEN_DAYS = "hidden_track_keys"
+    private const val KEY_ALLOW_DEMO = "allow_demo_when_away"
+    private const val KEY_VOICE = "voice_announcements"
+    private const val KEY_LAST_RESORT = "last_selected_resort"
+
+    private const val LEGACY_TRACK_FILE = "heavenly_track_current.json"
+    private const val TRACKS_DIR = "tracks"
 
     private val _state = MutableStateFlow(LiveSessionSnapshot())
     val state: StateFlow<LiveSessionSnapshot> = _state.asStateFlow()
@@ -46,63 +59,135 @@ object SkiSessionManager {
     @Volatile
     private var appContext: Context? = null
     @Volatile
-    private var dataset: ResortDataset? = null
-    @Volatile
-    private var tps: ThinPlateSpline? = null
+    private var prefs: SharedPreferences? = null
     @Volatile
     private var voiceSpeaker: VoiceSpeaker? = null
 
+    private val datasets = mutableMapOf<ResortId, ResortDataset>()
+    private val splines = mutableMapOf<ResortId, ThinPlateSpline>()
+    private val dayTracksByKey = linkedMapOf<String, SkiDayTrack>()
+
     private val runAnnouncer = RunAnnouncerEngine()
+    private var lastAnnouncerResort: ResortId? = null
     private var lastTrackElevFt: Int? = null
     private var lastTrackLatLon: Pair<Double, Double>? = null
+    private var activeDayKey: String? = null
     private var pointsSinceLastSave = 0
-    private var initializedFromDisk = false
+    private var initialized = false
 
     @Synchronized
     fun ensureInitialized(context: Context, loadedDataset: ResortDataset? = null) {
         val ctx = context.applicationContext
         if (appContext == null) {
             appContext = ctx
+            prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         }
         if (voiceSpeaker == null) {
             voiceSpeaker = VoiceSpeaker(ctx)
         }
         if (loadedDataset != null) {
-            dataset = loadedDataset
-            if (tps == null && loadedDataset.gcps.size >= 4) {
-                tps = ThinPlateSpline(loadedDataset.gcps)
-            }
+            registerDataset(loadedDataset)
         }
-        if (!initializedFromDisk) {
-            initializedFromDisk = true
-            restoreTrackFromDisk(ctx)
+        if (!initialized) {
+            initialized = true
+            loadPreferences()
+            migrateLegacyTrackIfPresent(ctx)
+            restoreAllTracksFromDisk(ctx)
         }
-        // If started directly by the Foreground Service after process restart, load bundled trails/GCPs in background
-        if (dataset == null) {
-            kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
-                runCatching {
-                    val repo = HeavenlyRepository(ctx)
-                    val bundled = repo.loadBundledDataset()
-                    updateDataset(bundled)
+        // Ensure all supported resorts are loaded in background for seamless auto-detection
+        val missingResorts = ResortId.entries.filter { it !in datasets }
+        if (missingResorts.isNotEmpty()) {
+            CoroutineScope(Dispatchers.IO).launch {
+                val repo = HeavenlyRepository(ctx)
+                for (r in missingResorts) {
+                    runCatching {
+                        val ds = repo.loadBundledDataset(r)
+                        registerDataset(ds)
+                    }
                 }
             }
         }
     }
 
-    fun updateDataset(updated: ResortDataset) {
-        dataset = updated
-        if (tps == null && updated.gcps.size >= 4) {
-            tps = ThinPlateSpline(updated.gcps)
+    @Synchronized
+    fun registerDataset(ds: ResortDataset) {
+        datasets[ds.resortId] = ds
+        if (ds.resortId !in splines && ds.gcps.size >= 4) {
+            splines[ds.resortId] = ThinPlateSpline(ds.gcps)
         }
     }
 
-    fun getSpline(): ThinPlateSpline? = tps
+    @Synchronized
+    fun getSpline(resort: ResortId): ThinPlateSpline? = splines[resort]
+
+    fun getLastSelectedResort(): ResortId {
+        return ResortId.fromId(prefs?.getString(KEY_LAST_RESORT, ResortId.HEAVENLY.id))
+    }
+
+    fun saveLastSelectedResort(resort: ResortId) {
+        prefs?.edit()?.putString(KEY_LAST_RESORT, resort.id)?.apply()
+    }
 
     fun setVoiceEnabled(enabled: Boolean, announceFeedback: Boolean = false) {
+        prefs?.edit()?.putBoolean(KEY_VOICE, enabled)?.apply()
         _state.update { it.copy(voiceAnnouncementsEnabled = enabled) }
         if (enabled && announceFeedback) {
             voiceSpeaker?.speak("Run announcements on")
         }
+    }
+
+    fun setAllowDemoWhenAway(allow: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_ALLOW_DEMO, allow)?.apply()
+        _state.update { it.copy(allowDemoWhenAway = allow) }
+    }
+
+    fun setShowTracksOnMap(show: Boolean) {
+        prefs?.edit()?.putBoolean(KEY_SHOW_TRACKS, show)?.apply()
+        _state.update { it.copy(showTracksOnMap = show) }
+    }
+
+    fun setTrackDayVisible(key: String, visible: Boolean) {
+        val updated = _state.value.hiddenTrackKeys.toMutableSet()
+        if (visible) updated.remove(key) else updated.add(key)
+        prefs?.edit()?.putStringSet(KEY_HIDDEN_DAYS, updated)?.apply()
+        _state.update { it.copy(hiddenTrackKeys = updated) }
+    }
+
+    fun showAllTrackDays() {
+        prefs?.edit()
+            ?.putBoolean(KEY_SHOW_TRACKS, true)
+            ?.putStringSet(KEY_HIDDEN_DAYS, emptySet())
+            ?.apply()
+        _state.update { it.copy(showTracksOnMap = true, hiddenTrackKeys = emptySet()) }
+    }
+
+    fun showOnlyTodayTracks() {
+        val today = todayDateIso()
+        val hidden = _state.value.savedDays
+            .filter { it.dateIso != today }
+            .map { it.key }
+            .toSet()
+        prefs?.edit()
+            ?.putBoolean(KEY_SHOW_TRACKS, true)
+            ?.putStringSet(KEY_HIDDEN_DAYS, hidden)
+            ?.apply()
+        _state.update { it.copy(showTracksOnMap = true, hiddenTrackKeys = hidden) }
+    }
+
+    @Synchronized
+    fun deleteTrackDay(key: String) {
+        dayTracksByKey.remove(key)
+        if (activeDayKey == key) {
+            lastTrackElevFt = null
+            lastTrackLatLon = null
+            activeDayKey = null
+        }
+        appContext?.let { ctx ->
+            runCatching { File(File(ctx.filesDir, TRACKS_DIR), "$key.json").delete() }
+        }
+        val updatedHidden = _state.value.hiddenTrackKeys - key
+        prefs?.edit()?.putStringSet(KEY_HIDDEN_DAYS, updatedHidden)?.apply()
+        publishDayTracks(updatedHidden)
     }
 
     fun speakDirect(text: String) {
@@ -120,38 +205,20 @@ object SkiSessionManager {
             lastTrackElevFt = cur?.elevFt
             lastTrackLatLon = cur?.let { it.lat to it.lon }
         } else {
-            persistTrackToDisk()
+            activeDayKey?.let { key ->
+                dayTracksByKey[key]?.let { persistDayTrackToDisk(it) }
+            }
         }
     }
 
-    fun clearRecordedTrack() {
-        lastTrackElevFt = null
-        lastTrackLatLon = null
-        pointsSinceLastSave = 0
-        _state.update { st ->
-            st.copy(
-                recordedTrack = emptyList(),
-                stats = SessionStats(
-                    isRecording = st.stats.isRecording,
-                    currentElevFt = st.stats.currentElevFt,
-                    currentSpeedMph = st.stats.currentSpeedMph
-                )
-            )
-        }
-        appContext?.let { ctx ->
-            runCatching { File(ctx.filesDir, TRACK_FILE_NAME).delete() }
-        }
-    }
-
-    /**
-     * Called directly from [SkiTrackingService] on every real GPS fix (foreground OR background).
-     * Returns a concise status string for updating the foreground service notification.
-     */
     @Synchronized
     fun onRealGpsReading(reading: LiveGpsReading): String {
-        val inside = ThinPlateSpline.isInsideHeavenlyArea(reading.lat, reading.lon)
-        val spline = tps
-        val (u, v) = if (inside && spline != null) {
+        val containing = ResortId.containing(reading.lat, reading.lon)
+        val nearby = ResortId.detectNearby(reading.lat, reading.lon)
+        val targetResort = containing ?: nearby
+
+        val spline = targetResort?.let { splines[it] }
+        val (u, v) = if (containing != null && spline != null) {
             spline.latLonToUv(reading.lat, reading.lon)
         } else {
             0.5f to 0.5f
@@ -170,14 +237,32 @@ object SkiSessionManager {
         )
 
         val st = _state.value
-        var newTrack = st.recordedTrack
         var updatedStats = st.stats.copy(
             currentElevFt = pt.elevFt,
             currentSpeedMph = pt.speedMph
         )
 
-        // Record GPS track whenever recording is active (auto-enabled by default!)
-        if (st.stats.isRecording && inside) {
+        // Record GPS track into today's per-resort day file when inside a supported resort
+        if (st.stats.isRecording && containing != null) {
+            val dateIso = dateIsoFromMs(pt.timestampMs)
+            val key = dayKey(dateIso, containing)
+            if (activeDayKey != key) {
+                activeDayKey = key
+                val existing = dayTracksByKey[key]
+                lastTrackElevFt = existing?.points?.lastOrNull()?.elevFt
+                lastTrackLatLon = existing?.points?.lastOrNull()?.let { it.lat to it.lon }
+            }
+
+            val existing = dayTracksByKey[key] ?: SkiDayTrack(
+                key = key,
+                dateIso = dateIso,
+                resortId = containing,
+                points = emptyList(),
+                verticalDropFt = 0,
+                distanceMiles = 0.0,
+                maxSpeedMph = 0f
+            )
+
             val prevLL = lastTrackLatLon
             val movedMeters = if (prevLL != null) {
                 ThinPlateSpline.haversineMeters(prevLL.first, prevLL.second, pt.lat, pt.lon)
@@ -189,25 +274,44 @@ object SkiSessionManager {
                     prevElev - pt.elevFt
                 } else 0
                 val addMiles = if (prevLL != null && movedMeters < 1000.0) movedMeters / 1609.344 else 0.0
-                updatedStats = updatedStats.copy(
-                    verticalDropFt = st.stats.verticalDropFt + drop,
-                    distanceMiles = st.stats.distanceMiles + addMiles,
-                    maxSpeedMph = maxOf(st.stats.maxSpeedMph, pt.speedMph)
+
+                val updatedDay = existing.copy(
+                    points = (existing.points + pt).takeLast(5000),
+                    verticalDropFt = existing.verticalDropFt + drop,
+                    distanceMiles = existing.distanceMiles + addMiles,
+                    maxSpeedMph = maxOf(existing.maxSpeedMph, pt.speedMph)
                 )
-                newTrack = (newTrack + pt).takeLast(5000)
+                dayTracksByKey[key] = updatedDay
                 lastTrackElevFt = pt.elevFt
                 lastTrackLatLon = pt.lat to pt.lon
+
+                updatedStats = updatedStats.copy(
+                    verticalDropFt = updatedDay.verticalDropFt,
+                    distanceMiles = updatedDay.distanceMiles,
+                    maxSpeedMph = updatedDay.maxSpeedMph
+                )
 
                 pointsSinceLastSave++
                 if (pointsSinceLastSave >= 5) {
                     pointsSinceLastSave = 0
-                    persistTrackToDisk(newTrack, updatedStats)
+                    persistDayTrackToDisk(updatedDay)
                 }
+            } else {
+                updatedStats = updatedStats.copy(
+                    verticalDropFt = existing.verticalDropFt,
+                    distanceMiles = existing.distanceMiles,
+                    maxSpeedMph = existing.maxSpeedMph
+                )
             }
         }
 
-        val ds = dataset
-        val detection = if (inside && ds != null) {
+        // Run & lift detection + spoken run transition announcements
+        if (containing != lastAnnouncerResort) {
+            lastAnnouncerResort = containing
+            runAnnouncer.reset()
+        }
+        val ds = containing?.let { datasets[it] }
+        val detection = if (containing != null && ds != null) {
             runAnnouncer.update(
                 lat = pt.lat,
                 lon = pt.lon,
@@ -272,32 +376,152 @@ object SkiSessionManager {
             newLastAnnouncement = announcement to System.currentTimeMillis()
         }
 
+        val sortedDays = sortedDaysList()
         _state.value = st.copy(
             currentPoint = pt,
-            isRealLocationAtHeavenly = inside,
-            isOutsideResort = !inside,
-            recordedTrack = newTrack,
+            detectedNearbyResort = nearby,
+            containingResort = containing,
+            savedDays = sortedDays,
             stats = updatedStats,
             nearestContext = nearest,
             lastAnnouncement = newLastAnnouncement
         )
 
-        return if (!inside) {
-            "GPS active (outside Heavenly)"
+        return if (containing == null) {
+            if (nearby != null) "Near ${nearby.shortName} · GPS active"
+            else "GPS active (away from Tahoe resorts)"
         } else {
-            val where = nearest?.let { (if (it.isLift) "Lift: " else "Run: ") + it.label } ?: "On Heavenly"
+            val where = nearest?.let { (if (it.isLift) "Lift: " else "Run: ") + it.label } ?: containing.shortName
             val distStr = String.format(Locale.US, "%.1f mi", updatedStats.distanceMiles)
             "$where · ${updatedStats.verticalDropFt}' vert · $distStr"
         }
     }
 
-    fun serializeTrackJson(track: List<TrackPoint>, stats: SessionStats): String {
+    fun persistTrackToDisk() {
+        activeDayKey?.let { key ->
+            dayTracksByKey[key]?.let { persistDayTrackToDisk(it) }
+        }
+    }
+
+    private fun loadPreferences() {
+        val p = prefs ?: return
+        val showTracks = p.getBoolean(KEY_SHOW_TRACKS, true)
+        val hidden = p.getStringSet(KEY_HIDDEN_DAYS, emptySet())?.toSet() ?: emptySet()
+        val allowDemo = p.getBoolean(KEY_ALLOW_DEMO, true)
+        val voice = p.getBoolean(KEY_VOICE, true)
+        _state.update {
+            it.copy(
+                showTracksOnMap = showTracks,
+                hiddenTrackKeys = hidden,
+                allowDemoWhenAway = allowDemo,
+                voiceAnnouncementsEnabled = voice
+            )
+        }
+    }
+
+    private fun migrateLegacyTrackIfPresent(ctx: Context) {
+        val legacy = File(ctx.filesDir, LEGACY_TRACK_FILE)
+        if (!legacy.exists()) return
+        runCatching {
+            val (pts, stats) = deserializeTrackJson(legacy.readText())
+            if (pts.isNotEmpty()) {
+                val dateIso = dateIsoFromMs(pts.first().timestampMs)
+                val resort = ResortId.containing(pts.first().lat, pts.first().lon) ?: ResortId.HEAVENLY
+                val key = dayKey(dateIso, resort)
+                val migrated = SkiDayTrack(
+                    key = key,
+                    dateIso = dateIso,
+                    resortId = resort,
+                    points = pts,
+                    verticalDropFt = stats.verticalDropFt,
+                    distanceMiles = stats.distanceMiles,
+                    maxSpeedMph = stats.maxSpeedMph
+                )
+                persistDayTrackToDisk(migrated)
+            }
+            legacy.delete()
+        }
+    }
+
+    private fun restoreAllTracksFromDisk(ctx: Context) {
+        val dir = File(ctx.filesDir, TRACKS_DIR)
+        if (!dir.exists()) return
+        dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }?.forEach { file ->
+            runCatching {
+                val day = deserializeDayTrackJson(file.readText(), file.nameWithoutExtension)
+                if (day.points.isNotEmpty()) {
+                    dayTracksByKey[day.key] = day
+                }
+            }
+        }
+        publishDayTracks(_state.value.hiddenTrackKeys)
+    }
+
+    private fun publishDayTracks(hiddenKeys: Set<String>) {
+        val sorted = sortedDaysList()
+        val today = todayDateIso()
+        val todayDay = sorted.firstOrNull { it.dateIso == today }
+        _state.update { st ->
+            st.copy(
+                savedDays = sorted,
+                hiddenTrackKeys = hiddenKeys,
+                stats = if (todayDay != null) {
+                    st.stats.copy(
+                        verticalDropFt = todayDay.verticalDropFt,
+                        distanceMiles = todayDay.distanceMiles,
+                        maxSpeedMph = todayDay.maxSpeedMph
+                    )
+                } else {
+                    st.stats.copy(verticalDropFt = 0, distanceMiles = 0.0, maxSpeedMph = 0f)
+                }
+            )
+        }
+    }
+
+    private fun sortedDaysList(): List<SkiDayTrack> =
+        dayTracksByKey.values.sortedByDescending { it.dateIso + "_" + it.resortId.id }
+
+    private fun persistDayTrackToDisk(day: SkiDayTrack) {
+        val ctx = appContext ?: return
+        if (day.points.isEmpty()) return
+        runCatching {
+            val dir = File(ctx.filesDir, TRACKS_DIR)
+            dir.mkdirs()
+            File(dir, "${day.key}.json").writeText(serializeDayTrackJson(day))
+        }
+    }
+
+    fun dayKey(dateIso: String, resort: ResortId): String = "${dateIso}_${resort.id}"
+
+    fun todayDateIso(): String = dateIsoFromMs(System.currentTimeMillis())
+
+    fun dateIsoFromMs(ms: Long): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("America/Los_Angeles")
+        return fmt.format(Date(ms))
+    }
+
+    fun formatDayLabel(dateIso: String): String {
+        val today = todayDateIso()
+        return runCatching {
+            val inFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            val outFmt = SimpleDateFormat("EEE, MMM d", Locale.US)
+            val d = inFmt.parse(dateIso)
+            val pretty = if (d != null) outFmt.format(d) else dateIso
+            if (dateIso == today) "Today · $pretty" else pretty
+        }.getOrDefault(dateIso)
+    }
+
+    fun serializeDayTrackJson(day: SkiDayTrack): String {
         val root = JSONObject()
-        root.put("verticalDropFt", stats.verticalDropFt)
-        root.put("distanceMiles", stats.distanceMiles)
-        root.put("maxSpeedMph", stats.maxSpeedMph.toDouble())
+        root.put("key", day.key)
+        root.put("dateIso", day.dateIso)
+        root.put("resortId", day.resortId.id)
+        root.put("verticalDropFt", day.verticalDropFt)
+        root.put("distanceMiles", day.distanceMiles)
+        root.put("maxSpeedMph", day.maxSpeedMph.toDouble())
         val arr = JSONArray()
-        for (p in track) {
+        for (p in day.points) {
             val o = JSONArray()
             o.put(p.lat)
             o.put(p.lon)
@@ -314,66 +538,62 @@ object SkiSessionManager {
         return root.toString()
     }
 
-    fun deserializeTrackJson(jsonStr: String): Pair<List<TrackPoint>, SessionStats> {
+    fun deserializeDayTrackJson(jsonStr: String, fallbackKey: String = ""): SkiDayTrack {
         val root = JSONObject(jsonStr)
-        val stats = SessionStats(
-            isRecording = true,
+        val resortId = ResortId.fromId(root.optString("resortId", ResortId.HEAVENLY.id))
+        val dateIso = root.optString("dateIso", todayDateIso())
+        val key = root.optString("key").ifBlank { fallbackKey.ifBlank { dayKey(dateIso, resortId) } }
+        val arr = root.optJSONArray("points")
+        val pts = ArrayList<TrackPoint>(arr?.length() ?: 0)
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONArray(i)
+                pts.add(
+                    TrackPoint(
+                        lat = o.getDouble(0),
+                        lon = o.getDouble(1),
+                        u = o.getDouble(2).toFloat(),
+                        v = o.getDouble(3).toFloat(),
+                        elevFt = o.getInt(4),
+                        speedMph = o.getDouble(5).toFloat(),
+                        bearingDeg = o.getDouble(6).toFloat(),
+                        accuracyMeters = o.getDouble(7).toFloat(),
+                        timestampMs = o.getLong(8)
+                    )
+                )
+            }
+        }
+        return SkiDayTrack(
+            key = key,
+            dateIso = dateIso,
+            resortId = resortId,
+            points = pts,
             verticalDropFt = root.optInt("verticalDropFt", 0),
             distanceMiles = root.optDouble("distanceMiles", 0.0),
             maxSpeedMph = root.optDouble("maxSpeedMph", 0.0).toFloat()
         )
-        val arr = root.optJSONArray("points") ?: return emptyList<TrackPoint>() to stats
-        val pts = ArrayList<TrackPoint>(arr.length())
-        for (i in 0 until arr.length()) {
-            val o = arr.getJSONArray(i)
-            pts.add(
-                TrackPoint(
-                    lat = o.getDouble(0),
-                    lon = o.getDouble(1),
-                    u = o.getDouble(2).toFloat(),
-                    v = o.getDouble(3).toFloat(),
-                    elevFt = o.getInt(4),
-                    speedMph = o.getDouble(5).toFloat(),
-                    bearingDeg = o.getDouble(6).toFloat(),
-                    accuracyMeters = o.getDouble(7).toFloat(),
-                    timestampMs = o.getLong(8)
-                )
-            )
-        }
-        return pts to stats
     }
 
-    fun persistTrackToDisk(
-        track: List<TrackPoint> = _state.value.recordedTrack,
-        stats: SessionStats = _state.value.stats
-    ) {
-        val ctx = appContext ?: return
-        if (track.isEmpty()) return
-        runCatching {
-            val json = serializeTrackJson(track, stats)
-            File(ctx.filesDir, TRACK_FILE_NAME).writeText(json)
-        }
+    fun serializeTrackJson(track: List<TrackPoint>, stats: SessionStats): String {
+        val day = SkiDayTrack(
+            key = dayKey(todayDateIso(), ResortId.HEAVENLY),
+            dateIso = todayDateIso(),
+            resortId = ResortId.HEAVENLY,
+            points = track,
+            verticalDropFt = stats.verticalDropFt,
+            distanceMiles = stats.distanceMiles,
+            maxSpeedMph = stats.maxSpeedMph
+        )
+        return serializeDayTrackJson(day)
     }
 
-    private fun restoreTrackFromDisk(ctx: Context) {
-        val file = File(ctx.filesDir, TRACK_FILE_NAME)
-        if (!file.exists()) return
-        runCatching {
-            val (pts, stats) = deserializeTrackJson(file.readText())
-            if (pts.isNotEmpty()) {
-                val last = pts.last()
-                lastTrackElevFt = last.elevFt
-                lastTrackLatLon = last.lat to last.lon
-                _state.update { st ->
-                    st.copy(
-                        recordedTrack = pts,
-                        stats = stats.copy(
-                            isRecording = st.stats.isRecording,
-                            currentElevFt = last.elevFt
-                        )
-                    )
-                }
-            }
-        }
+    fun deserializeTrackJson(jsonStr: String): Pair<List<TrackPoint>, SessionStats> {
+        val day = deserializeDayTrackJson(jsonStr)
+        return day.points to SessionStats(
+            isRecording = true,
+            verticalDropFt = day.verticalDropFt,
+            distanceMiles = day.distanceMiles,
+            maxSpeedMph = day.maxSpeedMph
+        )
     }
 }

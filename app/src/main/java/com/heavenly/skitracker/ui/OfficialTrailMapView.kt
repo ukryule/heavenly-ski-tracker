@@ -35,7 +35,7 @@ fun OfficialTrailMapView(
     overlayMode: OverlayMode,
     currentPoint: TrackPoint?,
     isOutsideResort: Boolean,
-    recordedTrack: List<TrackPoint>,
+    visibleTracks: List<RenderTrack>,
     selectedFeature: SelectedFeature?,
     focusTarget: FocusTarget?,
     isDemoMode: Boolean,
@@ -46,9 +46,9 @@ fun OfficialTrailMapView(
     val context = LocalContext.current
     var mapBitmap by remember { mutableStateOf<ImageBitmap?>(null) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(dataset.resortId) {
         mapBitmap = withContext(Dispatchers.IO) {
-            context.assets.open("heavenly_official_map.jpg").use { stream ->
+            context.assets.open(dataset.resortId.mapAsset).use { stream ->
                 val opts = BitmapFactory.Options().apply {
                     inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
                 }
@@ -412,15 +412,18 @@ fun OfficialTrailMapView(
                 }
             }
 
-            // 4. Recorded Ski Breadcrumb Trail
-            if (recordedTrack.size >= 2) {
+            // 4. Recorded Ski Breadcrumb Tracks (multi-day support, color-coded)
+            for (track in visibleTracks) {
+                if (track.points.size < 2) continue
                 val trackPath = Path()
-                recordedTrack.forEachIndexed { idx, pt ->
+                track.points.forEachIndexed { idx, pt ->
                     val s = uvToScreen(pt.u, pt.v, viewportSize, bmp.width, bmp.height, scale, pan)
                     if (idx == 0) trackPath.moveTo(s.x, s.y) else trackPath.lineTo(s.x, s.y)
                 }
-                drawPath(trackPath, Color.Black.copy(alpha = 0.5f), style = Stroke(9f, cap = StrokeCap.Round, join = StrokeJoin.Round))
-                drawPath(trackPath, SkiColors.TrackGold, style = Stroke(5.5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                val baseW = if (track.isToday) 6f else 4.5f
+                val alpha = if (track.isToday) 0.96f else 0.78f
+                drawPath(trackPath, Color.Black.copy(alpha = 0.45f), style = Stroke(baseW + 3.5f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+                drawPath(trackPath, Color(track.colorArgb).copy(alpha = alpha), style = Stroke(baseW, cap = StrokeCap.Round, join = StrokeJoin.Round))
             }
 
             // 5. Live GPS User Dot (large, DPI-scaled for goggle visibility) + Pulsing Ring + Heading Cone
@@ -436,8 +439,8 @@ fun OfficialTrailMapView(
                     center = pos
                 )
 
-                // Directional heading cone (Heavenly panorama faces South -> rotate bearing by +180 deg)
-                val mapHeadingDeg = (currentPoint.bearingDeg + 180f) % 360f
+                // Directional heading cone rotated to match resort panorama orientation
+                val mapHeadingDeg = (currentPoint.bearingDeg + dataset.resortId.panoramaHeadingOffsetDeg) % 360f
                 val rad = Math.toRadians(mapHeadingDeg.toDouble() - 90.0)
                 val spread = Math.toRadians(30.0)
                 val coneLen = 46f * dp

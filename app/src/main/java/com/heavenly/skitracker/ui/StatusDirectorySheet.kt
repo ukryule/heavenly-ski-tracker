@@ -101,6 +101,13 @@ fun StatusDirectorySheet(
         }
     }
 
+    // Dynamically collect mountain areas for the active resort (Heavenly OR Northstar)
+    val availableAreas = remember(dataset) {
+        val fromTrails = dataset.trails.map { it.area }.filter { it.isNotBlank() }
+        val fromLifts = dataset.lifts.map { it.mountain }.filter { it.isNotBlank() }
+        listOf("All") + (fromTrails + fromLifts).distinct().sorted()
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = SkiColors.NavySurface,
@@ -121,7 +128,7 @@ fun StatusDirectorySheet(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Heavenly Terrain & Lift Status",
+                        text = "${dataset.resortId.shortName} Terrain & Lift Status",
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                         color = SkiColors.SnowWhite
@@ -206,7 +213,7 @@ fun StatusDirectorySheet(
                     )
                 }
                 Spacer(modifier = Modifier.width(6.dp))
-                listOf("All", "California", "Nevada", "Top of Gondola").forEach { area ->
+                availableAreas.forEach { area ->
                     FilterChip(
                         selected = areaFilter == area,
                         onClick = { areaFilter = area },

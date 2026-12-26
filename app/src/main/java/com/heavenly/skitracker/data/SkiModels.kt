@@ -1,6 +1,78 @@
 package com.heavenly.skitracker.data
 
 import com.heavenly.skitracker.geo.ControlPoint
+import com.heavenly.skitracker.geo.ThinPlateSpline
+
+enum class ResortId(
+    val id: String,
+    val displayName: String,
+    val shortName: String,
+    val dataAsset: String,
+    val mapAsset: String,
+    val statusUrl: String,
+    val cacheFilename: String,
+    val minLat: Double,
+    val maxLat: Double,
+    val minLon: Double,
+    val maxLon: Double,
+    val centerLat: Double,
+    val centerLon: Double,
+    val panoramaHeadingOffsetDeg: Float
+) {
+    HEAVENLY(
+        id = "heavenly",
+        displayName = "Heavenly Mountain",
+        shortName = "Heavenly",
+        dataAsset = "heavenly_ski_data.json",
+        mapAsset = "heavenly_official_map.jpg",
+        statusUrl = "https://www.skiheavenly.com/the-mountain/mountain-conditions/terrain-and-lift-status.aspx",
+        cacheFilename = "terrain_status_heavenly.json",
+        minLat = 38.88,
+        maxLat = 38.99,
+        minLon = -119.98,
+        maxLon = -119.85,
+        centerLat = 38.9325,
+        centerLon = -119.9105,
+        panoramaHeadingOffsetDeg = 180f
+    ),
+    NORTHSTAR(
+        id = "northstar",
+        displayName = "Northstar California",
+        shortName = "Northstar",
+        dataAsset = "northstar_ski_data.json",
+        mapAsset = "northstar_official_map.jpg",
+        statusUrl = "https://www.northstarcalifornia.com/the-mountain/mountain-conditions/terrain-and-lift-status.aspx",
+        cacheFilename = "terrain_status_northstar.json",
+        minLat = 39.22,
+        maxLat = 39.30,
+        minLon = -120.18,
+        maxLon = -120.08,
+        centerLat = 39.2595,
+        centerLon = -120.1345,
+        panoramaHeadingOffsetDeg = 195f
+    );
+
+    fun contains(lat: Double, lon: Double): Boolean =
+        lat in minLat..maxLat && lon in minLon..maxLon
+
+    companion object {
+        fun fromId(id: String?): ResortId = entries.find { it.id == id } ?: HEAVENLY
+
+        /** Exact resort containing (lat, lon), or null if not physically on any supported mountain. */
+        fun containing(lat: Double, lon: Double): ResortId? =
+            entries.firstOrNull { it.contains(lat, lon) }
+
+        /** Auto-detect resort when on the mountain OR approaching within 15 km (e.g. Truckee / South Lake Tahoe). */
+        fun detectNearby(lat: Double, lon: Double, radiusKm: Double = 15.0): ResortId? {
+            containing(lat, lon)?.let { return it }
+            val nearest = entries.minByOrNull {
+                ThinPlateSpline.haversineMeters(lat, lon, it.centerLat, it.centerLon)
+            } ?: return null
+            val distKm = ThinPlateSpline.haversineMeters(lat, lon, nearest.centerLat, nearest.centerLon) / 1000.0
+            return if (distKm <= radiusKm) nearest else null
+        }
+    }
+}
 
 enum class LiftStatus(val code: Int, val label: String) {
     CLOSED(0, "Closed"),
@@ -111,7 +183,25 @@ data class TrackPoint(
     val timestampMs: Long
 )
 
+data class SkiDayTrack(
+    val key: String,          // e.g. "2026-12-26_heavenly"
+    val dateIso: String,      // "2026-12-26"
+    val resortId: ResortId,
+    val points: List<TrackPoint>,
+    val verticalDropFt: Int,
+    val distanceMiles: Double,
+    val maxSpeedMph: Float
+)
+
+data class RenderTrack(
+    val key: String,
+    val points: List<TrackPoint>,
+    val colorArgb: Long,
+    val isToday: Boolean
+)
+
 data class ResortDataset(
+    val resortId: ResortId,
     val mapWidth: Int,
     val mapHeight: Int,
     val gcps: List<ControlPoint>,

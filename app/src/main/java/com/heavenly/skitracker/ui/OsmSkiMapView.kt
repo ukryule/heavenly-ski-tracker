@@ -74,7 +74,7 @@ fun OsmSkiMapView(
     overlayMode: OverlayMode,
     tileStyle: OsmTileStyle,
     currentPoint: TrackPoint?,
-    recordedTrack: List<TrackPoint>,
+    visibleTracks: List<RenderTrack>,
     selectedFeature: SelectedFeature?,
     focusTarget: FocusTarget?,
     isDemoMode: Boolean,
@@ -125,7 +125,7 @@ fun OsmSkiMapView(
                 minZoomLevel = 12.0
                 maxZoomLevel = 18.5
                 controller.setZoom(14.0)
-                controller.setCenter(GeoPoint(38.9325, -119.9105))
+                controller.setCenter(GeoPoint(dataset.resortId.centerLat, dataset.resortId.centerLon))
                 overlays.add(overlay)
                 onResume()
                 mapViewRef = this
@@ -147,7 +147,7 @@ fun OsmSkiMapView(
                 dataset = dataset,
                 overlayMode = overlayMode,
                 currentPoint = currentPoint,
-                recordedTrack = recordedTrack,
+                visibleTracks = visibleTracks,
                 selectedFeature = selectedFeature,
                 isDemoMode = isDemoMode
             )
@@ -174,7 +174,7 @@ private class HeavenlySkiOsmOverlay(
     private var dataset: ResortDataset? = null
     private var overlayMode: OverlayMode = OverlayMode.ALL_STATUS
     private var currentPoint: TrackPoint? = null
-    private var recordedTrack: List<TrackPoint> = emptyList()
+    private var visibleTracks: List<RenderTrack> = emptyList()
     private var selectedFeature: SelectedFeature? = null
     private var isDemoMode: Boolean = false
 
@@ -259,14 +259,14 @@ private class HeavenlySkiOsmOverlay(
         dataset: ResortDataset,
         overlayMode: OverlayMode,
         currentPoint: TrackPoint?,
-        recordedTrack: List<TrackPoint>,
+        visibleTracks: List<RenderTrack>,
         selectedFeature: SelectedFeature?,
         isDemoMode: Boolean
     ) {
         this.dataset = dataset
         this.overlayMode = overlayMode
         this.currentPoint = currentPoint
-        this.recordedTrack = recordedTrack
+        this.visibleTracks = visibleTracks
         this.selectedFeature = selectedFeature
         this.isDemoMode = isDemoMode
     }
@@ -482,14 +482,19 @@ private class HeavenlySkiOsmOverlay(
             }
         }
 
-        // 6. Recorded GPS Ski Track
-        if (recordedTrack.size >= 2) {
+        // 6. Recorded GPS Ski Tracks (multi-day color-coded)
+        for (track in visibleTracks) {
+            if (track.points.size < 2) continue
             val tPath = Path()
-            recordedTrack.forEachIndexed { idx, pt ->
+            track.points.forEachIndexed { idx, pt ->
                 proj.toPixels(GeoPoint(pt.lat, pt.lon), tmpPt)
                 if (idx == 0) tPath.moveTo(tmpPt.x.toFloat(), tmpPt.y.toFloat())
                 else tPath.lineTo(tmpPt.x.toFloat(), tmpPt.y.toFloat())
             }
+            trackShadowPaint.strokeWidth = if (track.isToday) 11f else 8.5f
+            trackPaint.strokeWidth = if (track.isToday) 6.5f else 5f
+            trackPaint.color = track.colorArgb.toInt()
+            trackPaint.alpha = if (track.isToday) 245 else 205
             canvas.drawPath(tPath, trackShadowPaint)
             canvas.drawPath(tPath, trackPaint)
         }

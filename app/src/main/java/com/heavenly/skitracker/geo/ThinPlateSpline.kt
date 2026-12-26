@@ -20,8 +20,8 @@ data class ControlPoint(
  */
 class ThinPlateSpline(private val gcps: List<ControlPoint>, regularization: Double = 2e-4) {
 
-    private val lat0 = 38.935
-    private val lon0 = -119.910
+    private val lat0 = gcps.map { it.lat }.average()
+    private val lon0 = gcps.map { it.lon }.average()
     private val cosLat0 = cos(Math.toRadians(lat0))
 
     private val n = gcps.size
