@@ -705,7 +705,12 @@ private fun LiveTelemetryBar(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = nearest?.let {
-                                (if (it.isLift) "Near Lift: " else "On Run: ") + it.label
+                                val prefix = when {
+                                    it.isLift && it.statusText.startsWith("Riding") -> "Riding: "
+                                    it.isLift -> "Near Lift: "
+                                    else -> "On Run: "
+                                }
+                                prefix + it.label
                             } ?: "On ${dataset.resortId.displayName}",
                             color = SkiColors.SnowWhite,
                             fontSize = 14.sp,

@@ -13,8 +13,9 @@ data class RunDetectionResult(
 )
 
 /**
- * Stateful ski-run & lift transition detector with lift suppression,
- * hysteresis/debounce at trail junctions, and per-run cooldowns.
+ * Stateful ski-run & lift transition detector with explicit lift-riding lock,
+ * horizontal lift-direction tracking (immune to noisy phone GPS altitude),
+ * trail-junction debounce, and per-run cooldowns.
  *
  * Pure Kotlin (no Android framework dependencies) so it is thoroughly unit-testable.
  */
@@ -22,21 +23,31 @@ class RunAnnouncerEngine(
     private val confirmFixesRequired: Int = 2,
     private val sameRunCooldownMs: Long = 45_000L
 ) {
-    private data class ElevSample(val elevFt: Int, val lat: Double, val lon: Double, val tsMs: Long)
+    private data class MotionSample(val elevFt: Int, val lat: Double, val lon: Double, val tsMs: Long)
 
-    private val recentSamples = ArrayDeque<ElevSample>()
+    private val recentSamples = ArrayDeque<MotionSample>()
+
+    // Lift-lock state: once boarded, stays locked until arriving at the top terminal (or leaving lift line)
+    private var lockedLift: SkiLift? = null
+    private var reachedLockedLiftTop: Boolean = false
+    private var pendingLiftId: Int? = null
+    private var pendingLiftCount: Int = 0
+
+    // Run transition state
     private var activeRunKey: String? = null
     private var pendingRunKey: String? = null
-    private var pendingCount: Int = 0
-    private var currentlyOnLift: Boolean = false
+    private var pendingRunCount: Int = 0
     private val lastAnnouncedAtMs = mutableMapOf<String, Long>()
 
     fun reset() {
         recentSamples.clear()
+        lockedLift = null
+        reachedLockedLiftTop = false
+        pendingLiftId = null
+        pendingLiftCount = 0
         activeRunKey = null
         pendingRunKey = null
-        pendingCount = 0
-        currentlyOnLift = false
+        pendingRunCount = 0
         lastAnnouncedAtMs.clear()
     }
 
@@ -50,9 +61,8 @@ class RunAnnouncerEngine(
         trails: List<SkiTrail>,
         bypassDebounce: Boolean = false
     ): RunDetectionResult {
-        // Maintain short rolling window (~5 samples) for climb / lift direction detection
-        recentSamples.addLast(ElevSample(elevFt, lat, lon, timestampMs))
-        while (recentSamples.size > 5) {
+        recentSamples.addLast(MotionSample(elevFt, lat, lon, timestampMs))
+        while (recentSamples.size > 12) {
             recentSamples.removeFirst()
         }
 
@@ -83,39 +93,112 @@ class RunAnnouncerEngine(
             }
         }
 
-        // 2. Determine if skier is riding a ski lift (suppress run announcements while on lift)
-        val movingUpLift = bestLift != null && isMovingAlongLiftUphill(bestLift, recentSamples)
-        val climbing = elevDeltaFt >= 10
-        val onLift = bestLift != null && (
-            (bestLiftDist <= 42.0 && (climbing || movingUpLift)) ||
-                (bestLiftDist <= 22.0 && bestLiftDist < bestTrailDist - 3.0 && speedMph <= 15f)
-            )
+        // 2. Handle active LIFT LOCK first — never trigger on runs underneath until you reach the top!
+        val currentLocked = lockedLift
+        if (currentLocked != null) {
+            // Refresh lift object from latest list (in case status updated)
+            val refreshedLift = lifts.find { it.id == currentLocked.id } ?: currentLocked
+            val distToLockedLine = ThinPlateSpline.distanceToPolylineMeters(lat, lon, refreshedLift.coords)
+            val topPt = refreshedLift.coords.last()
+            val distToTop = ThinPlateSpline.haversineMeters(lat, lon, topPt.first, topPt.second)
+            val movingUp = isMovingAlongLiftUphill(refreshedLift)
+            val movingDown = isMovingAlongLiftDownhill(refreshedLift)
 
-        if (onLift) {
-            if (!currentlyOnLift) {
-                // Riding a lift resets active run & cooldowns so the next lap announces freshly!
-                activeRunKey = null
-                pendingRunKey = null
-                pendingCount = 0
-                lastAnnouncedAtMs.clear()
+            if (distToTop <= 80.0) {
+                reachedLockedLiftTop = true
             }
-            currentlyOnLift = true
-            return RunDetectionResult(
-                isOnLift = true,
-                activeLift = bestLift,
-                activeTrail = null,
-                distanceMeters = bestLiftDist.toInt(),
-                spokenAnnouncement = null
-            )
+
+            // Unlock conditions:
+            // (a) Reached top terminal and started moving off the lift (not continuing uphill on cable)
+            // (b) Clearly left the lift corridor (e.g. unloaded at Gondola mid-station > 90 m away)
+            // (c) Clearly skiing downhill fast (> 17 mph away from top terminal)
+            val exitedAtTop = reachedLockedLiftTop && (!movingUp && (distToLockedLine > 28.0 || bestTrailDist <= 45.0))
+            val leftCorridor = distToLockedLine > 90.0
+            val skiingDownhillFast = movingDown && speedMph >= 17f
+
+            if (exitedAtTop || leftCorridor || skiingDownhillFast) {
+                lockedLift = null
+                reachedLockedLiftTop = false
+                pendingLiftId = null
+                pendingLiftCount = 0
+                // Fall through to run detection below!
+            } else {
+                // Still riding the lift — stay 100% locked and suppress ALL run triggers
+                return RunDetectionResult(
+                    isOnLift = true,
+                    activeLift = refreshedLift,
+                    activeTrail = null,
+                    distanceMeters = distToLockedLine.toInt(),
+                    spokenAnnouncement = null
+                )
+            }
         }
 
-        currentlyOnLift = false
+        // 3. Not currently locked on a lift: check if boarding & heading up a ski lift
+        if (bestLift != null && bestLiftDist <= 48.0) {
+            val maxLiftSpeed = if (bestLift.type in listOf("tram", "gondola")) 23f else 17f
+            val topPt = bestLift.coords.last()
+            val distToTop = ThinPlateSpline.haversineMeters(lat, lon, topPt.first, topPt.second)
+            val movingUp = isMovingAlongLiftUphill(bestLift)
+            val movingDown = isMovingAlongLiftDownhill(bestLift)
+            val climbingSlowly = elevDeltaFt >= 15 && speedMph in 2f..maxLiftSpeed && !movingDown
 
-        // 3. Not on a lift: check if we are on a ski run (within 60 m)
+            val looksLikeBoardingLift = !bypassDebounce &&
+                distToTop > 85.0 &&
+                speedMph <= maxLiftSpeed &&
+                (movingUp || climbingSlowly)
+
+            if (looksLikeBoardingLift) {
+                if (pendingLiftId == bestLift.id) {
+                    pendingLiftCount++
+                } else {
+                    pendingLiftId = bestLift.id
+                    pendingLiftCount = 1
+                }
+
+                if (pendingLiftCount >= confirmFixesRequired) {
+                    // LOCK onto this lift & announce once!
+                    lockedLift = bestLift
+                    reachedLockedLiftTop = false
+                    pendingLiftId = null
+                    pendingLiftCount = 0
+                    // Reset run tracking so the next descent announces freshly
+                    activeRunKey = null
+                    pendingRunKey = null
+                    pendingRunCount = 0
+                    lastAnnouncedAtMs.clear()
+
+                    return RunDetectionResult(
+                        isOnLift = true,
+                        activeLift = bestLift,
+                        activeTrail = null,
+                        distanceMeters = bestLiftDist.toInt(),
+                        spokenAnnouncement = buildLiftAnnouncement(bestLift.displayName)
+                    )
+                }
+
+                // While confirming lift boarding (1st fix), already suppress any trail announcement!
+                return RunDetectionResult(
+                    isOnLift = true,
+                    activeLift = bestLift,
+                    activeTrail = null,
+                    distanceMeters = bestLiftDist.toInt(),
+                    spokenAnnouncement = null
+                )
+            } else {
+                pendingLiftId = null
+                pendingLiftCount = 0
+            }
+        } else {
+            pendingLiftId = null
+            pendingLiftCount = 0
+        }
+
+        // 4. Skiing on a run (not on a lift)
         val trail = bestTrail
         if (trail == null || bestTrailDist > 60.0) {
             pendingRunKey = null
-            pendingCount = 0
+            pendingRunCount = 0
             return RunDetectionResult(
                 isOnLift = false,
                 activeLift = if (bestLiftDist <= 140.0) bestLift else null,
@@ -130,7 +213,7 @@ class RunAnnouncerEngine(
 
         if (candidateKey == activeRunKey) {
             pendingRunKey = null
-            pendingCount = 0
+            pendingRunCount = 0
             return RunDetectionResult(
                 isOnLift = false,
                 activeLift = null,
@@ -140,20 +223,19 @@ class RunAnnouncerEngine(
             )
         }
 
-        // Hysteresis / debounce so momentary trail crossings don't spam announcements
         val required = if (bypassDebounce) 1 else confirmFixesRequired
         if (candidateKey == pendingRunKey) {
-            pendingCount++
+            pendingRunCount++
         } else {
             pendingRunKey = candidateKey
-            pendingCount = 1
+            pendingRunCount = 1
         }
 
         var announcement: String? = null
-        if (pendingCount >= required) {
+        if (pendingRunCount >= required) {
             activeRunKey = candidateKey
             pendingRunKey = null
-            pendingCount = 0
+            pendingRunCount = 0
 
             val lastTime = lastAnnouncedAtMs[candidateKey]
             val cooldownElapsed = lastTime == null || (timestampMs - lastTime) >= sameRunCooldownMs
@@ -172,20 +254,42 @@ class RunAnnouncerEngine(
         )
     }
 
-    private fun isMovingAlongLiftUphill(lift: SkiLift, samples: ArrayDeque<ElevSample>): Boolean {
-        if (samples.size < 2 || lift.coords.size < 2) return false
-        val first = samples.first()
-        val last = samples.last()
-        val moved = ThinPlateSpline.haversineMeters(first.lat, first.lon, last.lat, last.lon)
-        if (moved < 8.0) return false
+    /**
+     * Checks horizontal movement over the recent window along the lift axis toward the top terminal.
+     * Uses horizontal GPS coordinates (much cleaner than noisy vertical GPS altitude).
+     */
+    private fun isMovingAlongLiftUphill(lift: SkiLift): Boolean {
+        val (ref, cur, moved) = findDisplacedSamplePair(minMeters = 14.0) ?: return false
+        val topPt = lift.coords.last()
+        val dStartToTop = ThinPlateSpline.haversineMeters(ref.lat, ref.lon, topPt.first, topPt.second)
+        val dEndToTop = ThinPlateSpline.haversineMeters(cur.lat, cur.lon, topPt.first, topPt.second)
+        return (dStartToTop - dEndToTop) >= moved * 0.62
+    }
 
-        // OSM lifts are ordered bottom terminal (first) -> top terminal (last)
-        val topLat = lift.coords.last().first
-        val topLon = lift.coords.last().second
-        val dStartToTop = ThinPlateSpline.haversineMeters(first.lat, first.lon, topLat, topLon)
-        val dEndToTop = ThinPlateSpline.haversineMeters(last.lat, last.lon, topLat, topLon)
-        // Moving steadily closer to the top terminal
-        return (dStartToTop - dEndToTop) >= moved * 0.65
+    private fun isMovingAlongLiftDownhill(lift: SkiLift): Boolean {
+        val (ref, cur, moved) = findDisplacedSamplePair(minMeters = 16.0) ?: return false
+        val topPt = lift.coords.last()
+        val dStartToTop = ThinPlateSpline.haversineMeters(ref.lat, ref.lon, topPt.first, topPt.second)
+        val dEndToTop = ThinPlateSpline.haversineMeters(cur.lat, cur.lon, topPt.first, topPt.second)
+        return (dEndToTop - dStartToTop) >= moved * 0.55
+    }
+
+    private fun findDisplacedSamplePair(minMeters: Double): Triple<MotionSample, MotionSample, Double>? {
+        if (recentSamples.size < 2) return null
+        val cur = recentSamples.last()
+        // Walk backward to find a sample at least minMeters away (preferring a ~20–60m baseline)
+        var chosen: MotionSample? = null
+        var chosenDist = 0.0
+        for (i in recentSamples.size - 2 downTo 0) {
+            val s = recentSamples[i]
+            val d = ThinPlateSpline.haversineMeters(s.lat, s.lon, cur.lat, cur.lon)
+            if (d >= minMeters) {
+                chosen = s
+                chosenDist = d
+                if (d >= 28.0) break
+            }
+        }
+        return chosen?.let { Triple(it, cur, chosenDist) }
     }
 
     companion object {
@@ -196,8 +300,6 @@ class RunAnnouncerEngine(
             var s = rawName.trim()
                 .replace("Down Hill", "Downhill", ignoreCase = true)
                 .replace("trail", "Trail")
-            // Convert trailing "Upper" / "Lower" to natural spoken prefix:
-            // "Mombo Lower" -> "Lower Mombo", "California Trail Upper" -> "Upper California Trail"
             val lowerSuffix = Regex("""^(.+?)\s+Lower$""", RegexOption.IGNORE_CASE).matchEntire(s)
             if (lowerSuffix != null) {
                 s = "Lower ${lowerSuffix.groupValues[1]}"
@@ -208,6 +310,18 @@ class RunAnnouncerEngine(
             }
             return s
         }
+
+        fun formatSpokenLiftName(rawName: String): String {
+            val clean = rawName.trim()
+            val lower = clean.lowercase(Locale.US)
+            val hasLiftWord = listOf(
+                "express", "gondola", "tram", "lift", "quad", "triple", "double", "platter", "carpet"
+            ).any { lower.contains(it) }
+            return if (hasLiftWord) clean else "$clean lift"
+        }
+
+        fun buildLiftAnnouncement(rawLiftName: String): String =
+            "Starting ${formatSpokenLiftName(rawLiftName)}"
 
         fun buildAnnouncement(rawName: String, isOpen: Boolean, isGroomed: Boolean): String {
             val spoken = formatSpokenRunName(rawName)

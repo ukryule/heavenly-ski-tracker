@@ -174,30 +174,65 @@ class HeavenlyCoreTest {
         val trails = listOf(mombo, momboLower)
         val engine = RunAnnouncerEngine(confirmFixesRequired = 2, sameRunCooldownMs = 45_000L)
 
-        // 1. Riding uphill on Sky Express -> must be detected as lift, zero spoken announcements
-        val rLift1 = engine.update(38.9225, -119.9136, 8700, 10f, 1000L, lifts, trails)
-        val rLift2 = engine.update(38.9215, -119.9114, 8950, 10f, 3000L, lifts, trails)
-        assertTrue(rLift2.isOnLift)
-        assertNull(rLift1.spokenAnnouncement)
-        assertNull(rLift2.spokenAnnouncement)
+        // 1. Riding uphill on Sky Express directly over a crossing trail, EVEN WITH noisy GPS altitude & a mid-lift stop!
+        val underLiftTrail = SkiTrail(
+            id = 12, officialId = 102, officialName = "Sky Express Line", displayName = "Sky Express Line",
+            area = "California", difficulty = TrailDifficulty.BLACK,
+            isOpen = true, isGroomed = false,
+            coords = listOf(38.9175 to -119.9026, 38.9234 to -119.9157),
+            uv = listOf(0.55f to 0.14f, 0.61f to 0.49f),
+            labelLat = 38.920, labelLon = -119.909, labelU = 0.58f, labelV = 0.32f
+        )
+        val allTrails = listOf(mombo, momboLower, underLiftTrail)
 
-        // 2. Start skiing Mombo (descending) -> 1st fix waits for confirmation, 2nd fix announces!
-        val rMombo1 = engine.update(38.9215, -119.9216, 8900, 22f, 10_000L, lifts, trails)
+        // Start moving uphill along Sky Express from bottom -> announces "Starting Sky Express" once locked!
+        val rLift0 = engine.update(38.9234, -119.9156, 8560, 9f, 1000L, lifts, allTrails)
+        val rLift1 = engine.update(38.9231, -119.9149, 8590, 10f, 3000L, lifts, allTrails)
+        val rLift2 = engine.update(38.9228, -119.9142, 8580, 10f, 5000L, lifts, allTrails) // noisy altitude dip!
+        assertTrue(rLift2.isOnLift)
+        assertEquals("Starting Sky Express", rLift2.spokenAnnouncement)
+
+        // Mid-lift pause right over "Sky Express Line" trail -> MUST stay locked & silent (no false trail!)
+        val rPause1 = engine.update(38.9228, -119.9142, 8565, 0f, 8000L, lifts, allTrails)
+        val rPause2 = engine.update(38.9228, -119.9142, 8555, 0f, 11000L, lifts, allTrails)
+        assertTrue(rPause1.isOnLift)
+        assertTrue(rPause2.isOnLift)
+        assertNull(rPause1.spokenAnnouncement)
+        assertNull(rPause2.spokenAnnouncement)
+
+        // Arrive at top of Sky Express (38.9174, -119.9024)
+        val rTop = engine.update(38.9175, -119.9026, 10035, 6f, 30_000L, lifts, allTrails)
+        assertTrue(rTop.isOnLift)
+        assertNull(rTop.spokenAnnouncement)
+
+        // 2. Unload & start skiing Mombo (descending) -> unlocks lift & announces on 2nd confirming fix!
+        val rMombo1 = engine.update(38.9215, -119.9216, 8900, 22f, 40_000L, lifts, allTrails)
         assertFalse(rMombo1.isOnLift)
         assertNull(rMombo1.spokenAnnouncement)
 
-        val rMombo2 = engine.update(38.9222, -119.9226, 8820, 24f, 12_000L, lifts, trails)
+        val rMombo2 = engine.update(38.9222, -119.9226, 8820, 24f, 42_000L, lifts, allTrails)
         assertEquals("Starting Mombo, groomed", rMombo2.spokenAnnouncement)
 
         // 3. Continuing on Mombo -> stays silent
-        val rMombo3 = engine.update(38.9230, -119.9236, 8750, 24f, 14_000L, lifts, trails)
+        val rMombo3 = engine.update(38.9230, -119.9236, 8750, 24f, 44_000L, lifts, allTrails)
         assertNull(rMombo3.spokenAnnouncement)
 
         // 4. Transition to Mombo Lower -> announces natural "Starting Lower Mombo" on 2nd fix
-        val rLow1 = engine.update(38.9250, -119.9260, 8620, 21f, 16_000L, lifts, trails)
+        val rLow1 = engine.update(38.9250, -119.9260, 8620, 21f, 46_000L, lifts, allTrails)
         assertNull(rLow1.spokenAnnouncement)
-        val rLow2 = engine.update(38.9258, -119.9268, 8540, 20f, 18_000L, lifts, trails)
+        val rLow2 = engine.update(38.9258, -119.9268, 8540, 20f, 48_000L, lifts, allTrails)
         assertEquals("Starting Lower Mombo", rLow2.spokenAnnouncement)
+
+        // 5. Skiing DOWNHILL directly under Sky Express -> must NOT lock onto lift, announces Sky Express Line!
+        val engineDown = RunAnnouncerEngine(confirmFixesRequired = 2)
+        engineDown.update(38.9185, -119.9048, 9800, 22f, 1000L, lifts, allTrails)
+        val d2 = engineDown.update(38.9194, -119.9068, 9650, 24f, 3000L, lifts, allTrails)
+        assertFalse("Skiing downhill under a lift must not lock as riding lift", d2.isOnLift)
+        assertEquals("Starting Sky Express Line", d2.spokenAnnouncement)
+
+        // 6. Short lift names get "lift" suffix so they don't sound identical to trails
+        assertEquals("Starting Patsy's lift", RunAnnouncerEngine.buildLiftAnnouncement("Patsy's"))
+        assertEquals("Starting Comstock Express", RunAnnouncerEngine.buildLiftAnnouncement("Comstock Express"))
     }
 
     @Test
