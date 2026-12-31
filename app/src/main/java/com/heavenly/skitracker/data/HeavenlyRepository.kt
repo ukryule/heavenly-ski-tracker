@@ -147,11 +147,8 @@ class HeavenlyRepository(private val context: Context) {
             val resort = current.resortId
             val req = Request.Builder()
                 .url(resort.statusUrl)
-                .header(
-                    "User-Agent",
-                    "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
-                )
-                .header("Accept", "text/html,application/xhtml+xml")
+                .header("User-Agent", "TahoeSkiTracker/1.3 (Android)")
+                .header("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
                 .build()
 
             httpClient.newCall(req).execute().use { resp ->
@@ -160,7 +157,7 @@ class HeavenlyRepository(private val context: Context) {
                 }
                 val html = resp.body?.string() ?: error("Empty response from ${resort.shortName}")
                 val feedJson = TerrainStatusParser.extractFeedJson(html)
-                    ?: error("Could not find FR.TerrainStatusFeed on status page")
+                    ?: error("Status feed unavailable from ${resort.shortName} (${html.length}B)")
 
                 runCatching {
                     File(context.filesDir, resort.cacheFilename).writeText(feedJson)
